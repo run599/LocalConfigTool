@@ -236,6 +236,25 @@ try {
     $out.device = $usedDev
     L ('device = ' + $usedDev)
 
+    # ---------- 3b) 目标设备句柄（对象遍历用；kread 仍走上面那个句柄）----------
+    # 原实现只用同一个句柄，导致只能分析「自己」：
+    #   打开 RTCore64 → 只能拿到 RTCore64 的 DRIVER_OBJECT
+    #   打开目标设备 → 又发不出 RTCore64 的 kread IOCTL
+    # LCT_TARGET 显式指定「要遍历哪个设备」；未指定时退回 kread 设备（向后兼容）。
+    $targetText = Get-EnvOr 'LCT_TARGET' $usedDev
+    $hT = $h
+    $usedTarget = $usedDev
+    if ($targetText.Trim() -ne $usedDev) {
+        $th = [LctAnchor]::CreateFileW($targetText.Trim(), $access, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+        if ($th.ToInt64() -eq -1 -or $th.ToInt64() -eq 0) {
+            throw ('目标设备打不开: ' + $targetText + ' err=' + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        $hT = $th
+        $usedTarget = $targetText.Trim()
+    }
+    $out.target = $usedTarget
+    L ('target = ' + $usedTarget)
+
     # ---------- 4) ntoskrnl + PsLoadedModuleList ----------
     $ntBase = [LctAnchor]::KernelBase()
     $out.ntoskrnl = ('0x' + $ntBase.ToString('X'))
@@ -246,7 +265,7 @@ try {
     L 'kread 自检通过（读到 MZ）'
 
     # ---------- 5) 句柄 -> FILE_OBJECT -> DEVICE_OBJECT -> DRIVER_OBJECT ----------
-    $fileObj = [LctAnchor]::FindObject($h.ToInt64())
+    $fileObj = [LctAnchor]::FindObject($hT.ToInt64())
     $out.fileObject = ('0x' + $fileObj.ToString('X'))
     L ('FILE_OBJECT = 0x' + $fileObj.ToString('X'))
     if (-not [LctAnchor]::IsKernel($fileObj)) { throw 'FILE_OBJECT 不是有效内核地址（句柄表可能没匹配到）' }

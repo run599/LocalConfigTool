@@ -11,7 +11,7 @@
 
 | 文件 | 内容 | 建议读法 |
 |---|---|---|
-| `01-README.md` | 项目总览：两代定位、四步闭环、三种用法、88 个 verb 分类 | **先读** |
+| `01-README.md` | 项目总览：两代定位、四步闭环、三种用法、94 个 verb 分类 | **先读** |
 | `02-methodology.md` | 为什么这么设计（WHY + DECISIONS + WORKFLOW） | **再读**，理解"为什么" |
 | `03-core-engine.ps1` | 引擎入口（`Engine.ps1` + `Engine.psm1`）：verb 表 + 派发 | 想知道"有哪些 verb、怎么派发" |
 | `04-core-driver.psm1` | 驱动分析六个模块（Drivers / DriverProfiles / DriverVm / DriverMap / DriverProbe / DriverAudit） | **第二代核心**，四步闭环的实现 |
@@ -29,7 +29,7 @@
 
 ## 30 秒了解这个项目
 
-**它是什么**：一个 Windows 本地工具的引擎，**88 个 verb**，通过 **MCP**（4 个工具）暴露给任何 AI 宿主。
+**它是什么**：一个 Windows 本地工具的引擎，**94 个 verb**，通过 **MCP**（4 个工具）暴露给任何 AI 宿主。
 
 **两代能力**：
 

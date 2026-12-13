@@ -78,12 +78,38 @@ if (Test-Path -LiteralPath $OutDir) {
 }
 $null = New-Item -ItemType Directory -Path $OutDir -Force
 $null = & robocopy $toolRoot $OutDir /E /NFL /NDL /NJH /NJS /NP `
-    /XD (Join-Path $toolRoot 'var') (Join-Path $toolRoot 'ui-java\out') `
-    /XF '*.zip' 2>&1
+    /XD (Join-Path $toolRoot 'var') (Join-Path $toolRoot 'ui-java') (Join-Path $toolRoot 'ui') (Join-Path $toolRoot 'dist') `
+    /XF '*.zip' 'run-ui.cmd' '*.bak-*' 2>&1
 $rc = $LASTEXITCODE
 if ($rc -gt 3) { Write-Step ('robocopy 失败，exit=' + $rc); exit 1 }
 $copied = @(Get-ChildItem $OutDir -Recurse -File)
 Write-Step ('复制完成：' + $copied.Count + ' 个文件')
+
+# ---------------- 1.5) 脱敏：个人路径 / 样本指纹 ----------------
+#  注意：**不要**在这里替换样本 URL 的域名 —— 下面的 #5 段用「完整原始 URL」做精确清空，
+#        如果先把域名改了，那里的 Replace 就匹配不到，url 会残留（2026-11-19 实际踩到）。
+#  理由：文档/测试里可能残留作者的机器路径与真实样本哈希，公开仓库不该带上。
+#  只做定点字符串替换，不动逻辑。
+$redactRules = @(
+    @{ from = 'C:\Users\<you>';                      to = 'C:\Users\<your-user>' }
+    @{ from = 'E:\win\Windows 10 x64.vmx';          to = '<path-to-your.vmx>' }
+    @{ from = 'D:\vm\vmrun.exe';                    to = '<path-to-vmrun.exe>' }
+    @{ from = '01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd'; to = '0000000000000000000000000000000000000000000000000000000000000000' }
+)
+$redactedFiles = 0
+foreach ($f in @(Get-ChildItem $OutDir -Recurse -File -Include '*.ps1','*.psm1','*.json','*.md','*.cmd')) {
+    $txt = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
+    $orig = $txt
+    foreach ($r in $redactRules) {
+        # 用正则大小写不敏感替换（SHA 在代码里可能大写）
+        $txt = [regex]::Replace($txt, [regex]::Escape([string]$r.from), [string]$r.to, 'IgnoreCase')
+    }
+    if ($txt -ne $orig) {
+        [IO.File]::WriteAllText($f.FullName, $txt, (New-Object System.Text.UTF8Encoding($true)))
+        $redactedFiles++
+    }
+}
+Write-Step ('脱敏完成：' + $redactedFiles + ' 个文件被替换（个人路径 / 样本指纹）')
 
 # ---------------- 2) 占位插件：run.ps1 ----------------
 $placeholderRun = @'
@@ -252,8 +278,13 @@ if (Test-Path -LiteralPath $catPath) {
 }
 
 # 文档里的示例 JSON 同样要清（否则等于公开了样本来源）
-$docSamples = Join-Path $OutDir 'docs\SAMPLES.md'
-if (Test-Path -LiteralPath $docSamples) {
+$docSamplePaths = @(
+    (Join-Path $OutDir 'docs\\SAMPLES.md'),
+    (Join-Path $OutDir 'docs\\reference\\SAMPLES.md')
+)
+# 2026-11-19：兼容重构后的路径（docs\reference\SAMPLES.md）；两处都试。
+foreach ($docSamples in $docSamplePaths) {
+    if (-not (Test-Path -LiteralPath $docSamples)) { continue }
     $d = Get-Content -LiteralPath $docSamples -Raw -Encoding UTF8
     $before = $d
     if ($realUrl -ne '') { $d = $d.Replace($realUrl, '<your-driver-url>') }
@@ -262,7 +293,7 @@ if (Test-Path -LiteralPath $docSamples) {
     $d = $d.Replace('本机已实测：driver.load 成功、kread 读回 ntoskrnl MZ', '（示例：填入你自己的实测结论）')
     if ($d -ne $before) {
         [IO.File]::WriteAllText($docSamples, $d, (New-Object System.Text.UTF8Encoding($true)))
-        Write-Step 'docs\SAMPLES.md → 示例 JSON 里的真实 URL / 哈希已替换为占位'
+        Write-Step (($docSamples.Replace($OutDir, '')) + ' → 示例 URL/哈希已替换为占位')
     }
 }
 

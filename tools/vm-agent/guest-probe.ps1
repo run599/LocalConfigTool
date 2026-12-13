@@ -206,6 +206,8 @@ if ($usedDev -ne '') {
             }
         }
         L ('inHex 方式：' + $inBuf.Length + ' 字节')
+    # ★ 2026-11-17：inHex 分支也要记录实际 inSize，便于事后核对（VM-19f 靠它断言）
+    $out.payload = ('inSize={0} mode=inHex' -f $inBuf.Length)
     } else {
         # 48 字节：pad0(8) addr(u64) pad1(u32) offset(u32) readSize(u32) value(u32) pad3(16)
         $inBuf = New-Object byte[] 48
@@ -214,7 +216,10 @@ if ($usedDev -ne '') {
     }
     $outBuf = New-Object byte[] 48
     $ret = [uint32]0
-    $ok = [LctK]::DeviceIoControl($h, [uint32]$code, $inBuf, 48, $outBuf, 48, [ref]$ret, [IntPtr]::Zero)
+    # ★ 2026-11-15 修：nInBufferSize 必须用 inBuf 实际长度。
+    #   旧代码硬编码 48，导致 inSize 不等于 48 的所有码都返回 87（cmp edx, imm 失败）。
+    $inLen = [uint32]$inBuf.Length
+    $ok = [LctK]::DeviceIoControl($h, [uint32]$code, $inBuf, $inLen, $outBuf, 48, [ref]$ret, [IntPtr]::Zero)
     $werr = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     $out.ioctl = ('0x{0:X8}' -f $code)
     $out.payload = ('inSize={0} addr=0x{1:X} readSize={2}' -f $inBuf.Length, $targetAddr, $readSize)
