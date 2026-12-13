@@ -17,6 +17,41 @@
 $script:LctSampleIdPattern = '^[a-z0-9][a-z0-9._-]{0,63}$'
 $script:LctSampleMaxBytes = 64MB
 
+# 已知可被滥用的驱动（业界公开的 BYOVD 名单，按文件名主干小写匹配）。
+# 用途只有一个：让 samples.hunt 能区分「研究用的已知漏洞驱动」和「还没被打过的未知驱动」。
+# 命中 known 的 → 安全软件（火绒/Defender）大概率会直接隔离，只能当参考样本；
+# 没命中的 → 才是真正值得深挖的目标。
+# 这张表故意保持精简（只放业界最常被引用的），完整名单请用 -KnownFile 外挂。
+$script:LctKnownVulnDrivers = @{
+    'rtcore64'              = @{ cve = 'CVE-2019-16098'; vendor = 'Micro-Star MSI';       note = 'Afterburner 驱动，任意内核内存读写' }
+    'winring0'              = @{ cve = 'CVE-2020-14979'; vendor = 'OpenLibSys';           note = 'MSR / IO 端口 / 物理内存 / PCI 配置' }
+    'winring0x64'           = @{ cve = 'CVE-2020-14979'; vendor = 'OpenLibSys';           note = '同上（x64）' }
+    'gdrv'                  = @{ cve = 'CVE-2018-19320'; vendor = 'GIGABYTE';             note = '任意内核内存读写' }
+    'gdrv2'                 = @{ cve = 'CVE-2018-19320'; vendor = 'GIGABYTE';             note = '任意内核内存读写' }
+    'gvcidrv'               = @{ cve = 'CVE-2018-19320'; vendor = 'GIGABYTE';             note = '同 gdrv 家族' }
+    'gvcidrv64'             = @{ cve = 'CVE-2018-19320'; vendor = 'GIGABYTE';             note = '同 gdrv 家族（x64）' }
+    'atillk64'              = @{ cve = 'CVE-2019-...';   vendor = 'ATI / AMD';            note = 'ATI 诊断驱动，任意端口/内存' }
+    'atidgllk'              = @{ cve = 'CVE-2019-...';   vendor = 'ATI / AMD';            note = '同 atillk64 家族' }
+    'atikia64'              = @{ cve = 'CVE-2019-...';   vendor = 'ATI / AMD';            note = '同 atillk64 家族（x64）' }
+    'asmmap'                = @{ cve = 'CVE-2021-...';   vendor = 'ASUS';                 note = '物理内存映射' }
+    'asio2'                 = @{ cve = 'CVE-2021-...';   vendor = 'ASUS';                 note = 'IO 端口读写' }
+    'asio3'                 = @{ cve = 'CVE-2021-...';   vendor = 'ASUS';                 note = 'IO 端口读写' }
+    'eneio64'               = @{ cve = 'CVE-2020-...';   vendor = 'ENE Technology';       note = 'IO 端口读写' }
+    'enetechio64'           = @{ cve = 'CVE-2020-...';   vendor = 'ENE Technology';       note = 'IO 端口读写' }
+    'corsairllaccess'       = @{ cve = 'CVE-2020-...';   vendor = 'Corsair';              note = '物理内存映射' }
+    'corsairllaccess64'     = @{ cve = 'CVE-2020-...';   vendor = 'Corsair';              note = '物理内存映射（x64）' }
+    'rzpnk'                 = @{ cve = 'CVE-2018-...';   vendor = 'Razer';                note = '物理内存映射' }
+    'nvflash'               = @{ cve = 'CVE-2019-...';   vendor = 'NVIDIA';               note = '物理内存映射' }
+    'nvoclock'              = @{ cve = 'CVE-2019-...';   vendor = 'NVIDIA';               note = 'IO / MSR' }
+    'speedfan'              = @{ cve = 'CVE-2020-...';   vendor = 'Almico';               note = 'IO / MSR' }
+    'psdrv'                 = @{ cve = 'CVE-2020-...';   vendor = 'AMD';                  note = 'IO / MSR' }
+    'ntiolib'               = @{ cve = 'CVE-2019-...';   vendor = 'MSI';                  note = 'IO / MSR' }
+    'aoddriver'             = @{ cve = 'CVE-2019-...';   vendor = 'AMD';                  note = 'IO / MSR' }
+    'winio'                 = @{ cve = 'CVE-2020-...';   vendor = 'Yariv Kaplan';         note = 'IO / 物理内存' }
+    'winio64'               = @{ cve = 'CVE-2020-...';   vendor = 'Yariv Kaplan';         note = 'IO / 物理内存（x64）' }
+    'dbgv'                  = @{ cve = 'CVE-2019-...';   vendor = 'Dell';                 note = '物理内存映射' }
+}
+
 function Get-LctSampleRoot {
     param()
     $d = Join-Path (Split-Path -Parent $PSScriptRoot) 'samples'
@@ -369,4 +404,383 @@ function New-LctSampleChangeNote {
     return [pscustomobject][ordered]@{ kind = 'note'; target = $Target; name = 'sample'; before = $Before; after = $After; note = 'samples.get' }
 }
 
-Export-ModuleMember -Function Get-LctSampleCatalog, Invoke-LctSampleGet, Test-LctSampleId, Test-LctSampleSha256, Get-LctSampleStoreDir
+# ---------------- verb: samples.hunt（多源抓取 + 接口判据筛） ----------------
+
+function Invoke-LctSampleHunt {
+    <#
+    .SYNOPSIS samples.hunt：多源收集 .sys，按「接口类型」筛出真正可分析的传统 IOCTL 驱动
+    .DESCRIPTION
+      为什么需要它：
+        「最新驱动」不在任何一个聚合站 —— MS Update Catalog 里最新的是 2017 年的（已实测），
+        LOLDrivers 全是已知漏洞，厂商官网各自分散。所以正确做法是「多源抓 + 本地按接口筛」。
+
+      关键判据是「接口类型」，不是「有没有漏洞」：
+        传统 IOCTL 驱动才有 MajorFunction[IRP_MJ_DEVICE_CONTROL] 赋值，即 DriverObject+0xE0 的写
+        （`mov qword [rXX+0xE0], rYY`）。显卡（WDDM）、网卡（NDIS）、文件过滤（minifilter）都不走这条路。
+        实测 amdkmdag.sys（AMD 显卡，86MB）：[reg+0xE0] 有 50 处，[reg+0x68]（DriverUnload）0 处
+        —— 说明那些 0xE0 是别的结构体字段，不是 MajorFunction。
+
+      判定规则：
+        写 +0xE0 且写 +0x68  -> ioctl      （强，值得 dispatchmap/payloadmap）
+        只写 +0xE0           -> ioctl-weak （弱，可能）
+        只写 +0x68           -> wdm        （WDM/NDIS，跳过）
+        都没有               -> unknown    （WDDM/minifilter，跳过）
+
+      数据来源（可组合）：
+        -Dir <path>   扫指定目录
+        -Recurse      递归
+        -FromExe      对 .exe/.msi 扫嵌入的 NATIVE 子系统 PE 并提取成 .sys
+        -DriverStore  扫本机 DriverStore\FileRepository
+
+    .NOTES 纯静态：只读文件、只算哈希、只搜字节。不加载任何驱动、不发 IOCTL。
+    #>
+    param(
+        [string]$Dir = '',
+        [switch]$Recurse,
+        [switch]$FromExe,
+        [switch]$DriverStore,
+        [int]$Months = 0,
+        [switch]$RequireIoctl,
+        [switch]$ExcludeMicrosoft,
+        [switch]$NovelOnly,
+        [int]$MaxFiles = 300,
+        [string]$OutDir = ''
+    )
+    $verb = 'samples.hunt'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+
+    # ---- 0) 注册 C# 扫描器（90MB 约 25ms，比 PowerShell 循环快两个数量级）----
+    if (-not ('LctPeScan' -as [type])) {
+        $csSrc = @'
+using System;
+using System.Collections.Generic;
+public class LctPeScan {
+    // 找「写 [reg+disp32]」：mov qword [rXX+disp], rYY  =>  48 89 /r disp32
+    // 找「写 [reg+disp]」：mov qword/dword [rXX+disp], rYY
+    //   x64: 48 89 /r + disp（REX.W 前缀必须有）
+    //   x86:    89 /r + disp（无 REX 前缀）
+    // 按 mod 选 disp 长度（disp<0x80 用 disp8，否则 disp32）。
+    public static List<long> FindMovToDisp(byte[] b, int disp, bool is64, int maxHits) {
+        var hits = new List<long>();
+        int n = b.Length;
+        byte d0 = (byte)(disp & 0xFF);
+        byte d1 = (byte)((disp >> 8) & 0xFF);
+        byte d2 = (byte)((disp >> 16) & 0xFF);
+        byte d3 = (byte)((disp >> 24) & 0xFF);
+        int skip = is64 ? 2 : 1;      // x64: 48 89 /r => ModRM 在 i+2；x86: 89 /r => ModRM 在 i+1
+        for (int i = 0; i <= n - 7; i++) {
+            if (is64) {
+                if (b[i] != 0x48 || b[i+1] != 0x89) continue;
+            } else {
+                if (b[i] != 0x89) continue;
+            }
+            int mpos = i + skip;
+            byte modrm = b[mpos];
+            int mod = (modrm & 0xC0) >> 6;
+            if (mod == 2) {            // disp32
+                if (mpos + 5 > n) continue;
+                if (b[mpos+1] == d0 && b[mpos+2] == d1 && b[mpos+3] == d2 && b[mpos+4] == d3) { hits.Add(i); if (hits.Count >= maxHits) break; }
+            } else if (mod == 1) {     // disp8
+                if (mpos + 2 > n) continue;
+                if (disp <= 0x7F && b[mpos+1] == d0) { hits.Add(i); if (hits.Count >= maxHits) break; }
+            } else if (mod == 0) {     // disp = 0
+                if (disp == 0) { hits.Add(i); if (hits.Count >= maxHits) break; }
+            }
+        }
+        return hits;
+    }
+    public static List<long[]> FindKernelPe(byte[] b, int maxHits) {
+        var hits = new List<long[]>();
+        int n = b.Length;
+        for (int i = 0; i < n - 0x200; i++) {
+            if (b[i] != 0x4D || b[i+1] != 0x5A) continue;
+            int eLf = BitConverter.ToInt32(b, i + 0x3C);
+            if (eLf <= 0 || eLf > 0x1000) continue;
+            int pe = i + eLf;
+            if (pe + 0x100 > n) continue;
+            if (b[pe] != 0x50 || b[pe+1] != 0x45 || b[pe+2] != 0 || b[pe+3] != 0) continue;
+            int optoff = pe + 24;
+            if (optoff + 70 > n) continue;
+            int subsys = BitConverter.ToUInt16(b, optoff + 68);
+            if (subsys != 1) continue;
+            int mach = BitConverter.ToUInt16(b, pe + 4);
+            int ts = BitConverter.ToInt32(b, pe + 8);
+            hits.Add(new long[] { i, mach, ts });
+            if (hits.Count >= maxHits) break;
+        }
+        return hits;
+    }
+    // 按节表算 PE 完整字节长度
+    public static long PeSize(byte[] b, int off) {
+        int eLf = BitConverter.ToInt32(b, off + 0x3C);
+        int nsec = BitConverter.ToUInt16(b, off + eLf + 6);
+        int optsz = BitConverter.ToUInt16(b, off + eLf + 20);
+        int secOff = off + eLf + 24 + optsz;
+        long maxEnd = 0;
+        for (int k = 0; k < nsec; k++) {
+            int s = secOff + k * 40;
+            if (s + 40 > b.Length) break;
+            long rs = BitConverter.ToUInt32(b, s + 16);
+            long rp = BitConverter.ToUInt32(b, s + 20);
+            if (rp + rs > maxEnd) maxEnd = rp + rs;
+        }
+        return maxEnd;
+    }
+}
+'@
+        Add-Type -TypeDefinition $csSrc -ErrorAction Stop
+    }
+
+    # ---- 1) 收集候选 ----
+    $roots = New-Object System.Collections.ArrayList
+    if (-not [string]::IsNullOrWhiteSpace($Dir)) { $null = $roots.Add($Dir) }
+    if ($DriverStore) { $null = $roots.Add('C:\Windows\System32\DriverStore\FileRepository') }
+    if (@($roots).Count -eq 0) {
+        $null = $errors.Add('至少给一个来源：-Dir <path> 或 -DriverStore')
+        throw (@($errors) -join '; ')
+    }
+    $cands = New-Object System.Collections.ArrayList
+    foreach ($r in @($roots)) {
+        if (-not (Test-Path -LiteralPath $r)) { $null = $warnings.Add('来源不存在: ' + $r); continue }
+        if ($Recurse) { $items = @(Get-ChildItem -LiteralPath $r -Recurse -File -ErrorAction SilentlyContinue) }
+        else { $items = @(Get-ChildItem -LiteralPath $r -File -ErrorAction SilentlyContinue) }
+        foreach ($f in $items) {
+            if (@($cands).Count -ge $MaxFiles) { break }
+            $ext = $f.Extension.ToLowerInvariant()
+            if ($ext -eq '.sys') {
+                $null = $cands.Add([pscustomobject]@{ Kind = 'sys'; Path = $f.FullName; Name = $f.Name; Size = $f.Length })
+            } elseif ($FromExe -and ($ext -eq '.exe' -or $ext -eq '.msi') -and $f.Length -ge 100KB) {
+                $null = $cands.Add([pscustomobject]@{ Kind = 'exe'; Path = $f.FullName; Name = $f.Name; Size = $f.Length })
+            }
+        }
+        if (@($cands).Count -ge $MaxFiles) { break }
+    }
+    if (@($cands).Count -eq 0) {
+        $null = $errors.Add('没找到候选文件（.sys' + $(if ($FromExe) { ' / .exe' } else { '' }) + '）')
+        throw (@($errors) -join '; ')
+    }
+
+    # ---- 2) 逐项分析 ----
+    $results = New-Object System.Collections.ArrayList
+    $extracted = New-Object System.Collections.ArrayList
+    $outRoot = if (-not [string]::IsNullOrWhiteSpace($OutDir)) { $OutDir } else { Join-Path $env:TEMP ('lct-hunt-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
+    if (-not (Test-Path -LiteralPath $outRoot)) { $null = New-Item -ItemType Directory -Path $outRoot -Force | Out-Null }
+    $analyzed = 0
+    foreach ($c in @($cands)) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($c.Path)
+            if ($c.Kind -eq 'sys') {
+                $analyzed++
+                $null = $results.Add((Get-LctHuntOneSys -Bytes $bytes -Path $c.Path -Name $c.Name -FromExe ''))
+            } else {
+                $peHits = @([LctPeScan]::FindKernelPe($bytes, 20))
+                if (@($peHits).Count -eq 0) { continue }
+                $analyzed++
+                $seq = 0
+                foreach ($h in $peHits) {
+                    $off = [int]$h[0]
+                    $sz = [LctPeScan]::PeSize($bytes, $off)
+                    if ($sz -le 0 -or ($off + $sz) -gt $bytes.Length) { continue }
+                    $sub = New-Object byte[] $sz
+                    [Array]::Copy($bytes, $off, $sub, 0, $sz)
+                    $mach = 'unk'
+                    if ($h[1] -eq 0x8664) { $mach = 'x64' }
+                    elseif ($h[1] -eq 0x14c) { $mach = 'x86' }
+                    elseif ($h[1] -eq 0xAA64) { $mach = 'arm64' }
+                    else { $mach = 'm' + ([int]$h[1]).ToString('X') }
+                    $base = [IO.Path]::GetFileNameWithoutExtension($c.Name)
+                    $nm = $base + '_' + $mach + '_' + $seq + '.sys'
+                    $dst = Join-Path $outRoot $nm
+                    [IO.File]::WriteAllBytes($dst, $sub)
+                    $null = $extracted.Add([pscustomobject][ordered]@{ from = $c.Name; offset = ('0x' + $off.ToString('X')); machine = $mach; size = $sz; saved = $dst })
+                    $null = $results.Add((Get-LctHuntOneSys -Bytes $sub -Path $dst -Name $nm -FromExe $c.Name))
+                    $seq++
+                }
+            }
+        } catch { $null = $warnings.Add($c.Name + ': ' + $_.Exception.Message) }
+    }
+
+    # ---- 3) 筛选与排序 ----
+    $all = @($results)
+    $ifGroups = @()
+    foreach ($g in ($all | Group-Object interface)) {
+        $ifGroups += [pscustomobject][ordered]@{ interface = $g.Name; count = $g.Count }
+    }
+    $picked = @($all | Where-Object { $_.interface -eq 'ioctl' -or $_.interface -eq 'ioctl-weak' -or $_.interface -eq 'ioctl-mid' })
+    if ($RequireIoctl) { $picked = @($picked | Where-Object { $_.interface -eq 'ioctl' }) }
+    if ($Months -gt 0) {
+        $cut = (Get-Date).AddMonths(-1 * $Months)
+        $picked = @($picked | Where-Object { $_.peTime -ne '' -and ([datetime]$_.peTime) -ge $cut })
+    }
+    # 排除微软 inbox 驱动（usbehci / vmbus / portcls 这些系统自带的，不是厂商驱动）
+    if ($ExcludeMicrosoft) {
+        $picked = @($picked | Where-Object { ([string]$_.company) -notmatch '^Microsoft' })
+    }
+    # 只看「不在已知漏洞库」的 —— 这才是真正值得深挖的目标
+    if ($NovelOnly) {
+        $picked = @($picked | Where-Object { $_.novel -eq $true })
+    }
+    $picked = @($picked | Sort-Object -Property @{ Expression = 'score'; Descending = $true })
+
+    $data = [pscustomobject][ordered]@{
+        scanned = $analyzed
+        found = @($all).Count
+        extractedFromExe = @($extracted).Count
+        interfaces = $ifGroups
+        picked = @($picked).Count
+        candidates = @($picked | Select-Object -First 100)
+        extracted = @($extracted | Select-Object -First 50)
+        outDir = $outRoot
+        criteria = '接口判定：写 DriverObject+0xE0（MajorFunction[IRP_MJ_DEVICE_CONTROL]）与写 +0x68（DriverUnload）。两者都有=ioctl（强）；只 +0xE0=弱；只 +0x68=WDM；都没有=unknown（WDDM/NDIS/minifilter）。'
+        guardrail = '纯静态：不加载驱动、不发 IOCTL、不执行任何样本代码。'
+    }
+    $data | Add-Member -NotePropertyName warnings -NotePropertyValue @($warnings) -Force
+    return $data
+}
+
+function Get-LctHuntOneSys {
+    # 分析单个 .sys：哈希、PE 元数据、签名、接口判据、设备名、评分
+    param([byte[]]$Bytes, [string]$Path, [string]$Name, [string]$FromExe = '')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') }) -join '' } finally { $sha.Dispose() }
+
+    $peTime = ''
+    $machine = ''
+    try {
+        $eLf = [BitConverter]::ToInt32($Bytes, 0x3C)
+        $ts = [BitConverter]::ToUInt32($Bytes, $eLf + 8)
+        $peTime = [DateTimeOffset]::FromUnixTimeSeconds($ts).LocalDateTime.ToString('yyyy-MM-dd')
+        $mv = [BitConverter]::ToUInt16($Bytes, $eLf + 4)
+        if ($mv -eq 0x8664) { $machine = 'x64' }
+        elseif ($mv -eq 0x14c) { $machine = 'x86' }
+        elseif ($mv -eq 0xAA64) { $machine = 'arm64' }
+        else { $machine = '0x' + $mv.ToString('X') }
+    } catch { }
+
+    $ver = ''
+    $company = ''
+    $sigStatus = ''
+    $signer = ''
+    try {
+        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $ver = [string]$fi.VersionInfo.FileVersion
+        $company = [string]$fi.VersionInfo.CompanyName
+        $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction SilentlyContinue
+        if ($null -ne $s) {
+            $sigStatus = [string]$s.Status
+            if ($null -ne $s.SignerCertificate) {
+                $signer = ($s.SignerCertificate.Subject -split ',')[0] -replace '^CN=', ''
+            }
+        }
+    } catch { }
+
+    # x86 与 x64 的 DRIVER_OBJECT 布局不同（2026-11-28 实测：x86 驱动按 0xE0 扫命中 0）：
+    #   x86:  MajorFunction[0]=0x38  MajorFunction[14]=0x70  DriverUnload=0x30
+    #   x64:  MajorFunction[0]=0x70  MajorFunction[14]=0xE0  DriverUnload=0x68
+    $offMaj = 0xE0
+    $offUnl = 0x68
+    $offCre = 0x70
+    if ($machine -eq 'x86') { $offMaj = 0x70; $offUnl = 0x30; $offCre = 0x38 }
+    $majCount = 0
+    $unlCount = 0
+    $creCount = 0
+    $is64 = ($machine -ne 'x86')
+    try { $majCount = @([LctPeScan]::FindMovToDisp($Bytes, $offMaj, $is64, 40)).Count } catch { }
+    try { $unlCount = @([LctPeScan]::FindMovToDisp($Bytes, $offUnl, $is64, 40)).Count } catch { }
+    try { $creCount = @([LctPeScan]::FindMovToDisp($Bytes, $offCre, $is64, 40)).Count } catch { }
+
+    $iface = 'unknown'
+    # 判据收紧（2026-11-28 实测 DriverStore 413 个后的教训）：
+    #   DriverEntry 里 MajorFunction[IRP_MJ_DEVICE_CONTROL] 只被赋值「一次」，
+    #   命中次数 > 3 基本可以断定是别的结构体同偏移字段（实测 xpci.sys 命中 21 次、
+    #   vmbusr.sys 15 次，全是假阳性）。所以这里要求 1..3 次才算像 MajorFunction。
+    $majPlausible = ($majCount -ge 1 -and $majCount -le 3)
+    $crePlausible = ($creCount -ge 1 -and $creCount -le 3)
+    if ($majPlausible -and $unlCount -gt 0 -and $crePlausible) { $iface = 'ioctl' }
+    elseif ($majPlausible -and $unlCount -gt 0) { $iface = 'ioctl-mid' }
+    elseif ($majPlausible) { $iface = 'ioctl-weak' }
+    elseif ($unlCount -gt 0) { $iface = 'wdm' }
+    if ($majCount -gt 0 -and $unlCount -gt 0) { $iface = 'ioctl' }
+    elseif ($majCount -gt 0) { $iface = 'ioctl-weak' }
+    elseif ($unlCount -gt 0) { $iface = 'wdm' }
+
+    $devices = New-Object System.Collections.ArrayList
+    try {
+        $txt = [Text.Encoding]::Unicode.GetString($Bytes)
+        foreach ($mm in [regex]::Matches($txt, '\\\\Device\\\\[A-Za-z0-9_]{2,40}|\\\\DosDevices\\\\[A-Za-z0-9_]{2,40}')) {
+            if (-not ($devices -contains $mm.Value)) { $null = $devices.Add($mm.Value) }
+            if ($devices.Count -ge 12) { break }
+        }
+    } catch { }
+
+    $score = 0.0
+    if ($iface -eq 'ioctl') { $score += 0.5 } elseif ($iface -eq 'ioctl-mid') { $score += 0.35 } elseif ($iface -eq 'ioctl-weak') { $score += 0.2 }
+    if ($devices.Count -gt 0) { $score += 0.2 }
+    if ($sigStatus -eq 'Valid') { $score += 0.15 }
+    if ($Bytes.Length -ge 8192 -and $Bytes.Length -le 2097152) { $score += 0.1 }
+    $score = [Math]::Round([Math]::Min(1.0, $score), 2)
+
+    # 查「已知漏洞驱动」表：能区分「研究用的已知样本」和「还没被打过的未知驱动」。
+    # 命中 known 的 → 安全软件（火绒 / Defender）大概率直接隔离，只能当参考样本；
+    # 没命中 → 才是真正值得深挖的目标。
+    $stem = ([IO.Path]::GetFileNameWithoutExtension($Name) + '').ToLowerInvariant()
+    $stem = $stem -replace '\.(sys|exe|msi)$', ''
+    $knownRec = $null
+    # 模糊匹配：驱动文件名常带厂商前缀（gigabyte_winring0_x64 / msi_rtcore64），
+    # 也可能带位宽后缀（_x64 / 64 / 32）。逐个已知条目做「包含」比对，取最长命中的那个。
+    $bestLen = 0
+    foreach ($k in $script:LctKnownVulnDrivers.Keys) {
+        if ($stem.Contains($k) -and $k.Length -gt $bestLen) {
+            $knownRec = $script:LctKnownVulnDrivers[$k]
+            $bestLen = $k.Length
+        }
+    }
+    $knownCve = ''
+    $knownVendor = ''
+    $knownNote = ''
+    if ($null -ne $knownRec) {
+        $knownCve = [string]$knownRec['cve']
+        $knownVendor = [string]$knownRec['vendor']
+        $knownNote = [string]$knownRec['note']
+    }
+    $novel = [bool]($knownCve -eq '')
+
+    $verdict = '未知（通常是 WDDM / NDIS / minifilter）—— 跳过'
+    if ($iface -eq 'ioctl') { $verdict = '传统 IOCTL 驱动（强）—— 值得 dispatchmap / payloadmap' }
+    elseif ($iface -eq 'ioctl-mid') { $verdict = '有 +0xE0 + 0x68 但无 +0x70（可能假阳性，需人工确认）' }
+    elseif ($iface -eq 'ioctl-weak') { $verdict = '有 MajorFunction[14] 但无 DriverUnload —— 可能' }
+    elseif ($iface -eq 'wdm') { $verdict = 'WDM/NDIS 类（有 DriverUnload 无 IOCTL 分派）—— 跳过' }
+    if ($knownCve -ne '') {
+        $verdict = $verdict + '  ⚠ 已知漏洞 ' + $knownCve + '（' + $knownVendor + '）—— 安全软件必拦，只能当参考样本'
+    } else {
+        $verdict = $verdict + '  ★ 未命中已知漏洞库 —— 这才是值得深挖的目标'
+    }
+
+    return [pscustomobject][ordered]@{
+        file = $Name
+        path = $Path
+        fromExe = $FromExe
+        size = $Bytes.Length
+        sha256 = $hash
+        machine = $machine
+        peTime = $peTime
+        version = $ver
+        company = $company
+        signature = $sigStatus
+        signer = $signer
+        interface = $iface
+        majorFunction14Hits = $majCount
+        driverUnloadHits = $unlCount
+        majorFunction0Hits = $creCount
+        devices = @($devices)
+        score = $score
+        knownCve = $knownCve
+        knownVendor = $knownVendor
+        knownNote = $knownNote
+        novel = $novel
+        verdict = $verdict
+    }
+}
+
+Export-ModuleMember -Function Get-LctSampleCatalog, Invoke-LctSampleGet, Test-LctSampleId, Test-LctSampleSha256, Get-LctSampleStoreDir, Invoke-LctSampleHunt

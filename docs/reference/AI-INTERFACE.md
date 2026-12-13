@@ -17,7 +17,7 @@ AI 直接裸调 `Engine.ps1` 也能跑，但它不知道三件关键的事：
 
 | verb | 作用 | 副作用 |
 |---|---|---|
-| `ai.manifest` | 全部 88 个 verb 的 `mutating` / `needsElevation` / **`blockedNow`**（现在能不能做）+ 两条预置流程 + 安全规则 | 无 |
+| `ai.manifest` | 全部 94 个 verb 的 `mutating` / `needsElevation` / **`blockedNow`**（现在能不能做）+ 两条预置流程 + 安全规则 | 无 |
 | `ai.plan` | 把一句目标转成**有序步骤**（含每步为什么、是否需要提权、当前是否被阻），并给第一个可执行的写操作发**一次性确认短语** | 无（只落一个 10 分钟的短语记录） |
 | `ai.run` | 执行一个 verb；`mutating` + `apply=true` 时**必须**出示短语 | 取决于目标 verb |
 
@@ -65,7 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File core\Engine.ps1 -Verb ai.run
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\McpServer.ps1
 ```
 
-JSON-RPC 2.0 over stdio（每行一条消息），暴露 **4 个工具**（渐进披露，不把 88 个 verb 塞给模型）：
+JSON-RPC 2.0 over stdio（每行一条消息），暴露 **4 个工具**（渐进披露，不把 94 个 verb 塞给模型）：
 
 | 工具 | 说明 |
 |---|---|

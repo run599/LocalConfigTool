@@ -1666,14 +1666,19 @@ function Get-LctWdacVerify {
 
     $verdict = 'unclear'; $text = '尚不明确'; $reason = ''
     $recs = New-Object System.Collections.ArrayList
-    if (@($ev.blockEvents).Count -gt 0) {
+    # 顺序很重要：**先判"有没有系统策略"，再判拦截事件**。
+    # 否则机器上任何历史 3076/3077 事件（别的策略、别的时期留下的）都会被误归因成"我们的策略很危险"。
+    if (-not $sys.exists) {
+        $verdict = 'unclear'; $text = '尚不明确'
+        $reason = '未发现系统策略文件（' + $sys.path + '）：还没部署，或已被回滚。'
+        if (@($ev.blockEvents).Count -gt 0) {
+            $reason += '（日志里有 ' + @($ev.blockEvents).Count + ' 条历史拦截事件，但当前无策略在跑，不能归因于本工具）'
+        }
+        $null = $recs.Add('先执行 audit 部署（Deploy-LctWdacPolicy -Mode audit -ConfirmText I-UNDERSTAND-AUDIT -Apply）并重启。')
+    } elseif (@($ev.blockEvents).Count -gt 0) {
         $verdict = 'dangerous'; $text = '危险'
         $reason = '审计阶段已经出现实际拦截事件（' + @($ev.blockEvents).Count + ' 条，如 3076/3077）：转强制前必须先确认这些拦截没有打掉正常程序/系统组件。'
         $null = $recs.Add('先看 data.events.blockEvents 里的文件列表，确认被拦的都是你确实想拦的目标。')
-    } elseif (-not $sys.exists) {
-        $verdict = 'unclear'; $text = '尚不明确'
-        $reason = '未发现系统策略文件（' + $sys.path + '）：还没部署，或已被回滚。'
-        $null = $recs.Add('先执行 audit 部署（Deploy-LctWdacPolicy -Mode audit -ConfirmText I-UNDERSTAND-AUDIT -Apply）并重启。')
     } elseif ($needsRestart) {
         $verdict = 'unclear'; $text = '尚不明确'
         $reason = '策略文件已就位，但 CI 强制状态仍为 Off ⇒ 尚未重启生效，当前机器上没有策略在跑。'

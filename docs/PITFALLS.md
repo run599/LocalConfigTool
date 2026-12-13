@@ -237,6 +237,224 @@ pwsh -File A-params-only.ps1                ✔ ok-A
 我为了测 MCP 兼容性，让 `powershell.exe` 崩了十几次 —— 那十几次崩溃把会话搞坏了，
 然后我拿坏掉的状态当"环境 bug"写进了报告。**这个错误的代价是浪费了一整轮排查。**
 
+### 2.13 ★★ PowerShell **5.1 不支持三元运算符** `? :`，且 `pwsh` 的 ParseFile 查不出来
+
+**2026-11-17 踩到，代价是「整个模块静默不加载」。**
+
+```powershell
+severity = $isDanger ? 'high' : ''   # ← 只有 PS 7 支持
+```
+
+**在 `powershell.exe` 5.1 下**：
+
+```
+DriverProfiles: At ...:4494 char:34
+  severity = $isDanger ? 'high' : ''
+                          ~
+  Unexpected token '?' in expression or statement.
+```
+
+**后果链**：
+
+```
+① DriverProfiles.psm1 解析失败 → 整个模块不加载
+② 它的 16 个导出函数全部不可见
+③ 依赖它的 4 个 verb 全报 "Get-LctPrfXxx is not recognized"
+④ 但 Engine.psm1 的加载循环用 try/catch 吞掉了错误 → 只有 Get-LctLoadErrors 能看到
+```
+
+**最阴的地方**：**`Parser::ParseFile` 在 `pwsh` 下通过**（7 支持三元）→ 语法检查说 OK → **继续跑门禁，直到某个 verb 报"不可用"才发现**。
+
+**判据**：
+```powershell
+# 用 5.1 解析，而不是 pwsh
+powershell.exe -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile('<file>', [ref]$null, [ref]$err)"
+```
+
+**纪律**：**本项目要在 5.1 上跑，所有代码必须按 5.1 的语法写**：
+- ❌ `? :` 三元
+- ❌ `??` / `??=` 空合并
+- ❌ `&&` / `||`（7.3+）
+- ❌ `-Parallel`
+- ✅ 用 `if/else` / `@()` + `-ne $null` 代替
+
+**`Lint` 也应该用 5.1 解析**（现在用 `pwsh`，抓不到这类问题）。
+
+### 2.14 ★★ 用「行索引批量替换」改代码会**静默把文件搞成两倍长**
+
+**2026-11-17 实际发生，代价是一次完整回滚。**
+
+**做法**：先 `$L = Get-Content`，再 `$L[$i] = '...'`、`$L[0..$a] + $new + $L[$b..]`，最后 `WriteAllText`。
+
+**翻车过程**：
+
+```powershell
+# 意图：替换 L4370..L4381
+$L = @($L[0..4368]) + $fix + @($L[4381..($L.Count-1)])
+```
+
+**问题**：`$L[4381]` 不是我以为的位置（前一步已经把行号偏移了），
+于是**把文件开头一大段又复制了一遍** → **4514 行变成 8908 行**。
+
+**更糟的**：语法检查只报 `Missing closing '}'`（不指出真正原因），
+我连续三次"修复"都在错误的位置上继续叠加，越修越坏。
+
+**判据**：**改完立刻看行数**
+
+```powershell
+# 如果行数变化量和你的预期不一致 → 立刻停手，从备份恢复
+"$($L.Count) -> $($newL.Count)"
+```
+
+**纪律**：
+1. **改之前先 `Copy-Item` 备份**（这次靠备份从 ai-pack 恢复）
+2. **一次只改一处，改完立刻验语法 + 验行数增量**
+3. **不要用"行号区间"拼接** —— 用 `-replace`（定长替换）或"定位标记 + 精确切片"
+4. **语法错误里的行号可能是假的**（`L8708` 超过了文件总行数）
+
+### 2.15 反汇编的 `Bytes` 不能用「相邻分支间距」
+
+**2026-11-17**：`payloadmap` 曾用"下一个分支 RVA - 当前"作为反汇编长度（避免跨分支）。
+**实测踩坑**：`0x1596 → 0x15CF` 只差 **57 字节**，但 `0x1596` 分支里的 `MmUnmapIoSpace` call 在 57 之后
+—— 用间距限制**漏掉了 import**，导致**危险分支被误判成安全**。
+
+**根因**：**相邻分支 RVA 不是分支边界** —— 它们可能是**同一段代码的不同入口**（跳转表里多个目标指向同一函数的不同位置）。
+
+**修法**：**安全优先，固定 256**（宁误报不漏报）。
+误报的代价是"跳过一个本来安全的码"，漏报的代价是"把危险码当安全跑"。
+
+### 2.16 ★ 静默 bug 必须有回归测试：`nInBufferSize` 硬编码 48
+
+**2026-11-17 补的回归测试（VM-19a..g）。**
+
+**那个 bug 的形状**：
+
+```powershell
+DeviceIoControl($h, $code, $inBuf, 48, $outBuf, 48, ...)
+#                                    ↑ 硬编码，不管 $inBuf 实际多长
+```
+
+**为什么不报错**：`DeviceIoControl` 返回 `True`、`bytesReturned=48`、**驱动只是按 48 字节读**。
+一切"看起来正常"，**只是 `cmp edx, imm` 全部失败 → 全返回 87**。
+
+**为什么难发现**：87 被当成"这个码不认"（语义缺口），**实际是"工具没把长度传对"**。
+这个误判持续了整个项目周期。
+
+**回归测试写了两层**：
+
+| 层 | 断言 | 抓什么 |
+|---|---|---|
+| **静态**（VM-19a..d） | `DeviceIoControl` 的 `nInBufferSize` 必须是变量、必须等于 `$inBuf.Length`、全文不能有 `$inBuf, 48,` | 有人把硬编码改回来 |
+| **动态**（VM-19e..g） | 发 `inSize=8` 的码必须 `ok-data`、`bytesReturned=8`、`outHex` 非空 | 参数在链路上丢了 |
+
+**动态那条的铁证**：`outHex = F8-0C-00-00-FF-FF-FF-FF`
+—— **把端口号 `0x0CF8` 原样回填 + 读到 `0xFF`**，说明驱动真的收到了 8 字节。
+
+**教训（可推广）**：
+
+> **一个"看起来是理论局限"的问题，先怀疑底层工具的硬编码。**
+>
+> **判据**：如果某个能力"从来就没成功过"，而不是"偶尔失败"，
+> 那大概率不是能力不存在，是**某处常量写死了**。
+
+### 2.17 ★ `error` 和 `ok-data` 的语义相反，不能都叫「不严重」
+
+**2026-11-17 踩到（`DriverAccuracyTest` ACC-2e）。**
+
+**两个动态结论**：
+
+| worst | 含义 | 对风险的影响 |
+|---|---|---|
+| **`error`** | 畸形包**被拒** | **有输入校验** → `finalRisk` **降权** |
+| **`ok-data`** | 畸形包**全部成功** | **无输入校验** → `finalRisk` **升权**（能稳定利用，比崩溃更危险） |
+
+**测试断言的错误**：
+
+```powershell
+# 错：把两者都当"非严重"
+} else {
+    Check 'ACC-2e 非严重动态记录 → finalRisk 不上顶' ($finalRisk -lt 0.99)
+}
+```
+
+**实际**：`rtcore64` 的动态记录是 `ok-data`（所有变异都成功）→ `finalRisk = min(1.0, riskScore + 0.35) = 1.0`
+→ **断言说"不能顶满"，但顶满才是对的**。
+
+**修法**：按 `worst` 分别断言
+
+```powershell
+if ($dw -eq 'error') {
+    Check 'error 记录 → finalRisk 降权（有校验）' ($finalRisk -lt $riskScore)
+} else {
+    Check 'ok-data 记录 → finalRisk 升权（无校验=更危险）' ($finalRisk -ge $riskScore)
+}
+```
+
+**教训**：
+> **`error` 和 `ok-data` 在"是否危险"这个维度上是对立的 ——
+> 一个说明"挡住了"，一个说明"全放行了"。**
+>
+> **把两个对立的东西归进同一档，是分类错误，不是精度问题。**
+
+### 2.18 生成「另一种语言的脚本」时，换行符会静默消失
+
+**2026-11-23 踩到（`driver.vm.debug.script`）。**
+
+**症状**：生成的 WinDbg 脚本 13 行**全挤成一行**：
+
+```
+.echo ===LCT KD SCRIPT START===.symfix.reload!analyze -v...
+```
+
+**原因**：
+
+```powershell
+$txt = (@($lines) -join $nl)      # $nl 在模块里根本没定义
+                                  # → -join $null = 空字符串 = 没有分隔符
+```
+
+**为什么没被很快发现**：脚本文件**生成成功了**（466~551 字节）、**内容看着对**、`ok=true`
+—— 只有真的喂给 WinDbg 才会报语法错。
+
+**修法**：模块里要么定义 `$script:LctNl = "`r`n"`，要么**每处直接写 `-join "`r`n"`**。
+
+**纪律**：**生成「非 PowerShell 语言」的文件时（WinDbg 脚本 / JSON / CMD / XML），
+一定要 `Get-Content` 回来看一眼行数**：
+
+```powershell
+@(Get-Content $outFile).Count   # 应该等于你预期的行数
+```
+
+**判据**：如果行数是 1 而内容有多个 `;` —— 就是分隔符丢了。
+
+### 2.19 `$args` 陷阱**第三次踩**：测试脚本本身就栽在这上面
+
+**2026-11-23**：写 E2E 脚本时写了
+
+```powershell
+function Run-Eng($verb, $args, $apply)   # ← $args 被自动变量顶掉
+```
+
+**后果**：`$args` 变成"未绑定参数数组"（`@()`），调用方传的 `$null` 和 `@{...}` **全被替换成 `[]`**
+→ 引擎收到空数组 → 一半的 verb 报"参数缺失" → **E2E 假红 14 条**，而产品代码其实是对的。
+
+**这次的新认识**：**这个坑不只影响产品代码，影响任何"写测试/写脚本"的人**。
+**因为 `$args` 是 PowerShell 的自动变量，它在**所有**函数里都存在。**
+
+**纪律**：**永远不要用 `$args` 作形参名**。用 `$ArgBag` / `$ArgList` / `$Parameters`。
+
+### 2.20 测试用例不能依赖「上一次测试留下的文件」
+
+**2026-11-23**：`VM-19`（inSize 回归）之前一直 PASS，VM 回滚后变成 `sys-missing`。
+
+**原因**：它调 `driver.vm.matrix` 时**既没传 `sysPath`，也没自己推 `.sys`**
+→ `matrix` 用默认 `C:\lct\target.sys` → 那个文件是**11-17 那次测试留下的** → 被回滚后没了。
+
+**修法**：用例自己推 `.sys`（调 `driver.vm.push`），再用它返回的 `guestSys` 传给 `matrix`。
+
+**纪律**：**测试的"前置状态"必须由测试自己建立**。
+**"上次跑留下的"不是前置状态，是巧合。**
+
 ## §3 驱动与内核（实体机）
 
 ### 3.1 ★ kread 单次只支持 1/2/4 字节
@@ -321,7 +539,7 @@ VM 崩了两次。
 
 ### 4.1 中文用户名在 vmrun 命令行里乱码
 
-`C:\Users\时\lct` 传到 guest 变成 `C:\Users\鏃禱lct`。**guest 侧所有路径必须 ASCII**（用 `C:\lct\`）。
+`C:\Users\<you>\lct` 传到 guest 变成 `C:\Users\鏃禱lct`。**guest 侧所有路径必须 ASCII**（用 `C:\lct\`）。
 
 ### 4.2 `runProgramInGuest -File <脚本>` 静默不执行
 

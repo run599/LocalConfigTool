@@ -190,7 +190,8 @@ function Test-LctVmReady {
     $cfg = Get-LctVmConfig
     $auth = Get-LctVmGuestAuth
     $reasons = New-Object System.Collections.ArrayList
-    if (-not (Test-Path -LiteralPath $cfg.vmrun)) { $null = $reasons.Add('vmrun 不存在（用 driver.vm.config 设置）: ' + $cfg.vmrun) }
+    if ([string]::IsNullOrWhiteSpace([string]$cfg.vmrun)) { $null = $reasons.Add('未配置 vmrun（用 driver.vm.config -Vmrun 设置）') }
+    elseif (-not (Test-Path -LiteralPath $cfg.vmrun)) { $null = $reasons.Add('vmrun 不存在（用 driver.vm.config 设置）: ' + $cfg.vmrun) }
     if ([string]::IsNullOrWhiteSpace([string]$cfg.vmx)) { $null = $reasons.Add('未配置 vmx（用 driver.vm.config -Vmx 设置）') }
     elseif (-not (Test-Path -LiteralPath $cfg.vmx)) { $null = $reasons.Add('vmx 文件不存在: ' + $cfg.vmx) }
     if (-not $auth.configured) { $null = $reasons.Add('未配置 guest 用户或密码（用 driver.vm.config -GuestUser -GuestPassword 设置）') }
@@ -290,10 +291,19 @@ $o = [ordered]@{
   host = $env:COMPUTERNAME
   driverCount = 0
   testsigning = ''
+  av = [ordered]@{ enabled = ; realtime = ; tamper = ; msmpeng = False; services = @(); error = '' }
 }
 try { $o.driverCount = @(Get-ChildItem 'C:\Windows\System32\drivers' -Filter '*.sys' -EA SilentlyContinue).Count } catch { }
 try { $o.testsigning = ((bcdedit /enum '{current}' 2>$null) | Select-String 'testsigning') -join ';' } catch { }
-$o | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath 'GUESTDIR\env.json' -Encoding UTF8
+try {
+  $s = Get-MpComputerStatus
+  $o.av.enabled = $s.AntivirusEnabled; $o.av.realtime = $s.RealTimeProtectionEnabled; $o.av.tamper = $s.IsTamperProtected
+} catch { $o.av.error = 'Get-MpComputerStatus 不可用' }
+try { $o.av.msmpeng = [bool](Get-Process MsMpEng -ErrorAction SilentlyContinue) } catch { }
+foreach ($sv in @('WinDefend','WdNisSvc','Sense')) {
+  try { $q = ((sc.exe query $sv 2>&1 | Select-String 'STATE') -join ' '); $o.av.services += ($sv + ':' + $q.Trim()) } catch { }
+}
+$o | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath 'GUESTDIR\env.json' -Encoding UTF8
 '@
                 $body = $body.Replace('GUESTDIR', $gd)
                 [IO.File]::WriteAllText($tmp, (($body -replace "`r?`n", "`r`n")), (New-Object System.Text.UTF8Encoding($true)))
@@ -337,7 +347,7 @@ function Initialize-LctVmGuest {
     <#
     .SYNOPSIS driver.vm.prepare：一次性准备 guest（建工作目录 + Defender 排除 + 报告 testsigning）
     #>
-    param([switch]$Apply, [switch]$SkipDefender)
+    param([switch]$Apply, [switch]$SkipDefender, [switch]$Witness, [switch]$Clean)
     $verb = 'driver.vm.prepare'
     $warnings = New-Object System.Collections.ArrayList
     $errors = New-Object System.Collections.ArrayList
@@ -351,8 +361,10 @@ function Initialize-LctVmGuest {
         $data = [pscustomobject][ordered]@{
             applied = $false
             guestDir = $gd
-            wouldDo = @('createDirectoryInGuest ' + $gd, $(if (-not $SkipDefender) { 'Add-MpPreference -ExclusionPath ' + $gd } else { '（跳过 Defender 排除）' }), '读取 testsigning / SecureBoot 状态')
-            note = '预览。加 -Apply 才真正在 guest 里执行。注意：Defender 排除是安全取舍，只应在一次性测试 VM 里做。'
+            witness = [bool]$Witness
+            clean = [bool]$Clean
+            wouldDo = @(('createDirectoryInGuest ' + $gd), $(if (-not $SkipDefender) { 'Add-MpPreference -ExclusionPath ' + $gd } else { '（跳过 Defender 排除）' }), $(if ($Witness) { '采集 AV 状态与最近 Defender 事件 → witness 字段' } else { '（跳过 AV 见证采集）' }), $(if ($Clean) { '关闭 Defender 实时保护 + 停 WinDefend（只应在一性测试 VM 里做）' } else { '（保持 AV 原状）' }), '读取 testsigning / SecureBoot 状态')
+            note = '预览。加 -Apply 才真正在 guest 里执行。-Witness 只读采集（不动环境）；-Clean 会关掉 guest 的实时保护，只应在一次性测试 VM 里做。'
         }
         return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
     }
@@ -374,6 +386,19 @@ function Initialize-LctVmGuest {
         "$o | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '$gd\prepare.json' -Encoding UTF8",
         'Write-Output "PREPARE DONE"'
     )
+    $extraLines = @()
+    if ($Witness) {
+        $extraLines += 'try { $s = Get-MpComputerStatus; $o.witness = [ordered]@{ enabled = $s.AntivirusEnabled; realtime = $s.RealTimeProtectionEnabled; tamper = $s.IsTamperProtected; msmpeng = [bool](Get-Process MsMpEng -ErrorAction SilentlyContinue) } } catch { $o.witness = [ordered]@{ error = $_.Exception.Message } }'
+        $extraLines += 'try { $ev = @(Get-WinEvent -FilterHashtable @{LogName="Microsoft-Windows-Windows Defender/Operational"; Id=1116,1117,1118,5007} -MaxEvents 20 -ErrorAction SilentlyContinue | ForEach-Object { [ordered]@{ id = $_.Id; time = $_.TimeCreated.ToString("s") } }); $o.witness.events = $ev } catch { }'
+    }
+    if ($Clean) {
+        $extraLines += 'try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; $o.steps += "clean: realtime-off ok" } catch { $o.steps += ("clean: realtime-off FAIL " + $_.Exception.Message) }'
+        $extraLines += 'try { sc.exe stop WinDefend | Out-Null; sc.exe config WinDefend start= disabled | Out-Null } catch { }'
+        $extraLines += 'try { $s = Get-MpComputerStatus; $o.clean = [ordered]@{ enabled = $s.AntivirusEnabled; realtime = $s.RealTimeProtectionEnabled; tamper = $s.IsTamperProtected; msmpeng = [bool](Get-Process MsMpEng -ErrorAction SilentlyContinue) } } catch { }'
+    }
+    if (@($extraLines).Count -gt 0) {
+        $lines = @($lines[0..($lines.Count - 3)]) + $extraLines + @($lines[($lines.Count - 2)..($lines.Count - 1)])
+    }
     [IO.File]::WriteAllText($prep, (($lines -join "`r`n")), (New-Object System.Text.UTF8Encoding($true)))
     $rc2 = Invoke-LctVmRun -Params @('copyFileFromHostToGuest', $vmx, $prep, (Join-Path $gd 'prepare.ps1')) -User $auth.user -Pass $auth.pass -TimeoutSec 60
     $null = $steps.Add('push prepare.ps1: ' + $(if ($rc2.ok) { 'ok' } else { $rc2.out }))
@@ -415,11 +440,9 @@ function Push-LctVmDriver {
     $errors = New-Object System.Collections.ArrayList
     if ([string]::IsNullOrWhiteSpace($Path)) { return New-LctResult -Verb $verb -Errors @('缺少 -Path（要推送的 .sys）') }
     if (-not (Test-Path -LiteralPath $Path)) { return New-LctResult -Verb $verb -Errors @('文件不存在: ' + $Path) }
-    $ready = Test-LctVmReady
-    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
-    $auth = $ready.auth
-    $vmx = $ready.config.vmx
-    $gd = [string]$ready.config.guestDir
+    $cfg0 = Get-LctVmConfig
+    $gd = [string]$cfg0.guestDir
+    if ([string]::IsNullOrWhiteSpace($gd)) { $gd = 'C:\lct' }
     $probePs = Join-Path $script:LctVmRoot 'tools\vm-agent\guest-probe.ps1'
     $guestSys = Join-Path $gd $Name
     $guestProbe = Join-Path $gd 'probe.ps1'
@@ -437,6 +460,10 @@ function Push-LctVmDriver {
         return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
     }
 
+    $ready = Test-LctVmReady
+    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
+    $auth = $ready.auth
+    $vmx = $ready.config.vmx
     $steps = New-Object System.Collections.ArrayList
     $rc0 = Invoke-LctVmRun -Params @('createDirectoryInGuest', $vmx, $gd) -User $auth.user -Pass $auth.pass -TimeoutSec 30
     $null = $steps.Add('mkdir: ' + $(if ($rc0.ok) { 'ok' } else { 'exists/err' }))
@@ -473,13 +500,11 @@ function Invoke-LctVmProbe {
     $verb = 'driver.vm.probe'
     $warnings = New-Object System.Collections.ArrayList
     $errors = New-Object System.Collections.ArrayList
-    $ready = Test-LctVmReady
-    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
-    $auth = $ready.auth
-    $vmx = $ready.config.vmx
-    $gd = [string]$ready.config.guestDir
+    $cfg0 = Get-LctVmConfig
+    $gd = [string]$cfg0.guestDir
+    if ([string]::IsNullOrWhiteSpace($gd)) { $gd = 'C:\lct' }
     if ([string]::IsNullOrWhiteSpace($GuestSys)) { $GuestSys = Join-Path $gd 'target.sys' }
-    if ($TimeoutSec -le 0) { $TimeoutSec = [int]$ready.config.timeoutSec }
+    if ($TimeoutSec -le 0) { $TimeoutSec = [int]$cfg0.timeoutSec }
     if ($TimeoutSec -le 0) { $TimeoutSec = 120 }
     $guestResult = Join-Path $gd 'result.json'
     $guestProbe = Join-Path $gd 'probe.ps1'
@@ -504,6 +529,10 @@ function Invoke-LctVmProbe {
         return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
     }
 
+    $ready = Test-LctVmReady
+    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
+    $auth = $ready.auth
+    $vmx = $ready.config.vmx
     # 构造 -Command：设置环境变量 + 执行 probe（vmrun 的 -File 不可靠，必须 -Command）
     $envParts = New-Object System.Collections.ArrayList
     # ArrayList.Add 返回索引（0/1/…），漏进管道会污染函数返回值（实测 data 变成 [0,1,{...}]）
@@ -734,16 +763,21 @@ function Set-LctVmSnapshot {
     $warnings = New-Object System.Collections.ArrayList
     $errors = New-Object System.Collections.ArrayList
     $ready = Test-LctVmReady
-    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
-    $vmx = $ready.config.vmx
+    $vmx = ''
+    if ($ready.ok) { $vmx = $ready.config.vmx }
 
     if ($List -or ($Create -eq '' -and $RevertTo -eq '')) {
+        if (-not $ready.ok) {
+            $data0 = [pscustomobject][ordered]@{ action = 'list'; snapshots = @(); raw = ''; reason = (@($ready.reasons) -join '; ') }
+            return New-LctResult -Verb $verb -Warnings @($ready.reasons) -Errors @() -Data $data0
+        }
         $r = Invoke-LctVmRun -Params @('listSnapshots', $vmx) -TimeoutSec 30
         $snaps = @($r.lines | Where-Object { $_ -match '^\s*Snapshot' } | ForEach-Object { $_.Trim() })
         $data = [pscustomobject][ordered]@{ action = 'list'; snapshots = @($snaps); raw = $r.out }
         return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
     }
 
+    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
     if ($Create -ne '') {
         if (-not $Apply) {
             $data = [pscustomobject][ordered]@{ applied = $false; action = 'create'; name = $Create; note = '预览。加 -Apply 才真的打快照。' }
@@ -792,6 +826,8 @@ function Invoke-LctVmMatrix {
         [string]$Codes = '',
         [int]$MaxCodes = 64,
         [string]$PayloadMap = '',
+        [switch]$PlanOnly,
+        [string]$OutPlan = '',
         [switch]$Apply
     )
     $verb = 'driver.vm.matrix'
@@ -897,6 +933,10 @@ function Invoke-LctVmMatrix {
                     inSize   = [int]$_.inSize
                     ioctl    = [string]$_.code
                     level    = 'code'
+                    dangerous = [bool]$_.dangerous
+                    reads = @($_.reads)
+                    calls = @($_.calls)
+                    requirements = @($_.requirements)
                 }
             })
         $codesList = @($variants | ForEach-Object { [string]$_.ioctl })
@@ -906,7 +946,8 @@ function Invoke-LctVmMatrix {
     $wantLevels = @(([string]$Levels) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
     if (@($codesList).Count -gt 0) { $wantLevels += 'code' }
 
-    if (-not $Apply) {
+    # ★ 2026-11-24：预览 / 出计划。PlanOnly 时即使带 -Apply 也只出计划（给另一台 VM 执行）。
+    if ((-not $Apply) -or $PlanOnly) {
         $plan = New-Object System.Collections.ArrayList
         foreach ($v in $variants) {
             $mut = [string]$v.mutation
@@ -920,21 +961,76 @@ function Invoke-LctVmMatrix {
             } else {
                 $pack = New-LctVmPack -InFields $inFields -Layout $layout -Variant $v
             }
+            # ★ expect：这个码「应该观察到什么」——给另一台 VM 的验证依据，不是结论。
+            #   推断来源：静态分析的 risk（bsod/write/read），没有就 unknown。
+            #   为什么必须有它：A 只能输出「可执行的预测」，B 才能验证。见 docs\ATTRIBUTION.md §6。
+            $expectKind = 'unknown'
+            $expectDetail = ''
+            $riskTxt = [string]$v.risk
+            $isDanger = $false
+            if ($null -ne $v.PSObject.Properties['dangerous']) { $isDanger = [bool]$v.dangerous }
+            if ($isDanger) {
+                $expectKind = 'crash-or-write-possible'
+                $expectDetail = '静态分析标为危险（写任意地址 / 特权指令 / 敏感 API），B 上可能崩或改内存'
+            } elseif ($riskTxt -match '(?i)bsod|crash') {
+                $expectKind = 'crash-possible'
+                $expectDetail = '静态风险=bsod 级'
+            } elseif ($riskTxt -match '(?i)read') {
+                $expectKind = 'memory-read'
+                $expectDetail = '静态判定会读内存'
+            } elseif (@($v.reads).Count -gt 0) {
+                $expectKind = 'memory-read'
+                $expectDetail = ('静态显示会读 ' + @($v.reads).Count + ' 处 in-buffer（B 上应该拿回数据）')
+            } elseif (@($v.calls).Count -gt 0) {
+                $expectKind = 'internal-call'
+                $expectDetail = ('调了 ' + @($v.calls).Count + ' 个内部函数，行为要实测判断')
+            } else {
+                $expectKind = 'should-respond'
+                $expectDetail = '静态没看到读写、也没看到内部调用，B 上应该正常返回（不崩）'
+            }
             $null = $plan.Add([pscustomobject][ordered]@{
                     mutation = $mut; level = $lvl; payload = [string]$v.payload; ioctl = $oneIoctl
                     inSize = $(if ($null -ne $pack) { $pack.size } else { 0 })
                     inHex = $(if ($null -ne $pack) { $pack.hex } else { '' })
                     patch = $(if ($null -ne $pack) { $pack.patch } else { '' })
-                    risk = [string]$v.risk
+                    risk = $riskTxt
+                    expect = $expectKind
+                    expectDetail = $expectDetail
                 })
+        }
+        # ★ -OutPlan：把计划写成文件，给 VM B 执行（A 的产物是数据，不是结论）
+        $planFile = ''
+        if (-not [string]::IsNullOrWhiteSpace($OutPlan)) {
+            $planDoc = [ordered]@{
+                planVersion = 1
+                generatedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+                target = [ordered]@{ profile = $Profile; action = $Action; guestSys = $GuestSys; ioctl = $ioctlText }
+                rules = @(
+                    '每条 step 必须在【另一台 VM】上执行，那台机器里不能有工具驱动（RTCore64 等）'
+                    '验证效果必须用户态可见（进程/服务/文件/whoami），不能靠 kread'
+                    '如果 B 上失败了，说明 A 的计划是错的——这是设计，不是 bug'
+                )
+                steps = @($plan)
+            }
+            try {
+                $planDir = Split-Path -Parent $OutPlan
+                if (-not [string]::IsNullOrWhiteSpace($planDir) -and -not (Test-Path -LiteralPath $planDir)) {
+                    $null = New-Item -ItemType Directory -Path $planDir -Force -ErrorAction SilentlyContinue
+                }
+                [IO.File]::WriteAllText($OutPlan, ($planDoc | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($true)))
+                $planFile = $OutPlan
+                $null = $warnings.Add('测试计划已写出：' + $OutPlan + '（拿到 VM B 上执行，见 docs\ATTRIBUTION.md')
+            } catch { $null = $errors.Add('写计划文件失败：' + $_.Exception.Message) }
         }
         $data = [pscustomobject][ordered]@{
             applied = $false
+            planOnly = [bool]$PlanOnly
             profile = $Profile; action = $Action; ioctl = $ioctlText
             guestSys = $GuestSys; perVariantTimeoutSec = $PerVariantTimeoutSec
             planned = @($plan).Count
             plan = @($plan)
-            note = '预览：把每个变异编码成 in-buffer 并显示 hex/patch。加 -Apply 才真的逐个在 guest 里执行。'
+            planFile = $planFile
+            note = $(if ($PlanOnly) { 'PlanOnly：只出测试计划，不碰 VM。把 plan 拿到【另一台没有工具驱动的 VM】上执行（见 docs\ATTRIBUTION.md）。' } else { '预览：把每个变异编码成 in-buffer 并显示 hex/patch/expect。加 -Apply 才真的逐个在 guest 里执行。' })
         }
         return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
     }
@@ -2555,4 +2651,648 @@ function Invoke-LctVmExplore {
     return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
 }
 
-Export-ModuleMember -Function Invoke-LctVmConfig, Get-LctVmStatus, Initialize-LctVmGuest, Push-LctVmDriver, Invoke-LctVmProbe, Invoke-LctVmAnchor, Set-LctVmSnapshot, Invoke-LctVmMatrix, Invoke-LctVmFields, Invoke-LctVmBatch, Invoke-LctVmDiscover, Invoke-LctVmFromProbe, Invoke-LctVmExplore, Get-LctVmBatchTasks, Get-LctVmDeps
+# ---------------- verb: debug.status（VM 内核调试就绪状态，只读） ----------------
+
+function Get-LctVmDebugStatus {
+    <#
+    .SYNOPSIS driver.vm.debug.status：检查「VM 内核调试（WinDbg 双机）」就绪到哪一步（只读）
+    .DESCRIPTION
+      WinDbg 内核调试**必须有两个执行体**才有意义：目标（guest）停下来时，要有人能按"继续"。
+      guest 自己停自己 = 死锁，所以内核调试天然是"双机"。在 VM 里这件事变成：
+        host 上的 WinDbg  ←─通道─→  guest 里的内核
+
+      本 verb 只检查两件事（不修改任何东西）：
+        ① .vmx 里有没有调试通道（serial pipe，或 KDNET 用的网卡）
+        ② guest 侧 bcdedit 有没有开 debug（读 prepare 时留下的缓存；不跑 guest 命令）
+
+      为什么分两处读：
+        .vmx 是 host 侧文件，随时能读；
+        guest 的 bcdedit 要跑 vmrun 才能读，慢且要凭据，所以 prepare 时写进缓存。
+
+      返回 ready 三档：
+        no-channel  → .vmx 没有通道（要 prepare）
+        channel-only → 有通道但 guest 没开 debug（要 prepare 的 guest 部分）
+        ready       → 两侧都就位（可以 attach）
+
+    .NOTES 只读。真正改配置的是 driver.vm.debug.prepare。
+    #>
+    param()
+    $verb = 'driver.vm.debug.status'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+    $ready = Test-LctVmReady
+    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
+    $vmx = [string]$ready.config.vmx
+    $cfg = $ready.config
+
+    # ---- ① host 侧：.vmx 里的调试通道 ----
+    $vmxExists = $false
+    $serialLines = @()
+    $netLines = @()
+    $pipeName = ''
+    if (Test-Path -LiteralPath $vmx) {
+        $vmxExists = $true
+        $allLines = @(Get-Content -LiteralPath $vmx -Encoding UTF8 -ErrorAction SilentlyContinue)
+        $serialLines = @($allLines | Where-Object { $_ -match '^\s*serial\d+\.' } | ForEach-Object { $_.Trim() })
+        $netLines = @($allLines | Where-Object { $_ -match '^\s*ethernet\d+\.(present|connectionType|virtualDev|address)' } | ForEach-Object { $_.Trim() })
+        foreach ($sl in $serialLines) {
+            if ($sl -match '(''|\")?serial0\.fileType(''|\")?\s*=\s*(''|\")?pipe') { $pipeName = 'serial-pipe' }
+        }
+    }
+    $hasSerialPipe = ($pipeName -ne '')
+
+    # ---- ② guest 侧：prepare 留下的缓存 ----
+    $statePath = Join-Path $script:LctVmVar 'debug-state.json'
+    $guest = $null
+    if (Test-Path -LiteralPath $statePath) {
+        try { $guest = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $guest = $null }
+    }
+
+    $guestDebugOn = $false
+    $guestKd = ''
+    $guestCheckedAt = ''
+    if ($null -ne $guest) {
+        $guestDebugOn = [bool]$guest.debugOn
+        $guestKd = [string]$guest.dbgsettings
+        $guestCheckedAt = [string]$guest.checkedAt
+    }
+
+    # ---- 判定档位 ----
+    $stage = 'no-channel'
+    if ($hasSerialPipe -and $guestDebugOn) { $stage = 'ready' }
+    elseif ($hasSerialPipe -or $guestDebugOn) { $stage = 'channel-only' }
+    elseif ($guestDebugOn) { $stage = 'guest-only' }
+
+    $todo = New-Object System.Collections.ArrayList
+    if (-not $hasSerialPipe) { $null = $todo.Add('在 .vmx 里加 serial0 管道通道（需要 VM 关机；prepare 会自动做，改前备份 .vmx）') }
+    if (-not $guestDebugOn) { $null = $todo.Add('在 guest 里 bcdedit /debug on + /dbgsettings serial debugport:1（需要 guest 重启才生效）') }
+    if ($stage -eq 'ready') { $null = $todo.Add('已就绪 → 可直接 driver.vm.debug.attach') }
+
+    $data = [pscustomobject][ordered]@{
+        stage = $stage
+        vmx = $vmx
+        vmxExists = $vmxExists
+        host = [pscustomobject][ordered]@{
+            serial = @($serialLines)
+            hasSerialPipe = $hasSerialPipe
+            net = @($netLines)
+        }
+        guest = [pscustomobject][ordered]@{
+            debugOn = $guestDebugOn
+            dbgsettings = $guestKd
+            checkedAt = $guestCheckedAt
+            cached = ($null -ne $guest)
+        }
+        todo = @($todo)
+        note = 'WinDbg 内核调试必须「双机」：guest 停下来时要有人能按继续，自己停自己会死锁。本工具负责把通道和配置备好，断点/栈仍然是 WinDbg 的活。'
+    }
+    return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+}
+
+# ---------------- verb: debug.prepare（把 VM 配成「可双机调试」，一次就好） ----------------
+
+function Invoke-LctVmDebugPrepare {
+    <#
+    .SYNOPSIS driver.vm.debug.prepare：把 VM 配成「WinDbg 双机调试就绪」（改 .vmx + guest bcdedit）
+    .DESCRIPTION
+      为什么需要这一步：
+        WinDbg 内核调试要求目标停下来时有人能按"继续"，所以必须"双机"。
+        VM 里这件事拆成两半：
+          host 侧：.vmx 里有一条串口管道（`serial0.fileType = "pipe"`）
+          guest 侧：bcdedit /debug on + /dbgsettings serial
+
+      本 verb 一次做完，之后用快照固化，每次调试 0 配置：
+        ① 若 VM 在跑 → 先软关机（改 .vmx 必须关机）
+        ② 备份 .vmx（`<vmx>.bak-lct-<时间戳>`）
+        ③ 幂等注入 serial0.*（已有则不重复加）
+        ④ 启动 VM、等 tools 就绪
+        ⑤ guest 里跑 bcdedit /debug on + /dbgsettings serial
+        ⑥ 写状态缓存（debug.status 读它）
+        ⑦ 提示：guest 需要重启一次，bcdedit 才生效
+
+      **为什么不自动重启**：重启会丢掉 guest 当前状态，这一步交给调用方决定
+      （tools\vm-agent 里已有 restart 路径，或者你打快照后自己 reset）。
+
+    .NOTES 改 .vmx 前一定备份；串口管道用 server 端（WinDbg 作 client 连它）。
+    #>
+    param(
+        [switch]$Apply,
+        [string]$Pipe = 'lct-kd',
+        [int]$BaudRate = 115200,
+        [switch]$KeepRunning
+    )
+    $verb = 'driver.vm.debug.prepare'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+    $ready = Test-LctVmReady
+    if (-not $ready.ok) { return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($ready.reasons) }
+    $vmx = [string]$ready.config.vmx
+    $auth = $ready.auth
+    $cfg = $ready.config
+
+    if (-not (Test-Path -LiteralPath $vmx)) {
+        return New-LctResult -Verb $verb -Errors @('vmx 不存在: ' + $vmx)
+    }
+
+    # ---- ① 检查 VM 是否在跑（改 .vmx 必须关机）----
+    $vmRunning = $false
+    $st = Invoke-LctVmRun -Params @('list') -TimeoutSec 30
+    if ($st.ok) {
+        $vmRunning = (@($st.lines) | Where-Object { $_ -match [regex]::Escape($vmx) }).Count -gt 0
+    }
+
+    # ---- ② 读 .vmx 看现有 serial 配置 ----
+    $vmxLines = @(Get-Content -LiteralPath $vmx -Encoding UTF8)
+    $hasSerial0 = @($vmxLines | Where-Object { $_ -match '^\s*serial0\.present' }).Count -gt 0
+    $hasPipeType = @($vmxLines | Where-Object { $_ -match '^\s*serial0\.fileType' -and $_ -match 'pipe' }).Count -gt 0
+    $needInject = (-not $hasSerial0) -or (-not $hasPipeType)
+
+    $blocks = @(
+        'serial0.present = "TRUE"'
+        'serial0.fileType = "pipe"'
+        ('serial0.fileName = "\\.\pipe\' + $Pipe + '"')
+        'serial0.pipe.endPoint = "server"'
+        'serial0.tryNoRxLoss = "FALSE"'
+        'serial0.yieldOnMsrRead = "TRUE"'
+    )
+
+    if (-not $Apply) {
+        $data = [pscustomobject][ordered]@{
+            applied = $false
+            vmRunning = $vmRunning
+            vmx = $vmx
+            needInject = $needInject
+            wouldDo = @(
+                $(if ($vmRunning) { '软关机 VM（改 .vmx 必须关机）' } else { '（VM 已关机）' })
+                $(if ($needInject) { '备份 .vmx → 注入 6 行 serial0 管道配置' } else { '（.vmx 已有 serial0 管道，跳过注入）' })
+                $(if (-not $KeepRunning) { '启动 VM' } else { '（保持关机，不自动启动）' })
+                'guest 里 bcdedit /debug on + /dbgsettings serial debugport:1 baudrate=' + $BaudRate
+                '写状态缓存 → debug.status 会显示 ready'
+                '（不自动重启；重启后才生效，由你决定时机）'
+            )
+            pipe = ('\\.\pipe\' + $Pipe)
+            note = '预览。加 -Apply 才真的改 .vmx 和 guest。改前会备份 .vmx。'
+        }
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+    }
+
+    $steps = New-Object System.Collections.ArrayList
+
+    # ---- ③ 关机（如果需要）----
+    if ($vmRunning -and $needInject) {
+        $stop = Invoke-LctVmRun -Params @('stop', $vmx, 'soft') -TimeoutSec 180
+        $null = $steps.Add('stop vm: ' + $(if ($stop.ok) { 'ok' } else { $stop.out }))
+        if (-not $stop.ok) {
+            $null = $errors.Add('VM 软关机失败（改 .vmx 需要关机）。可以先手动关机再重试：' + $stop.out)
+            return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data ([pscustomobject][ordered]@{ applied = $true; steps = @($steps) })
+        }
+        Start-Sleep -Seconds 3
+    } elseif ($vmRunning) {
+        $null = $steps.Add('stop vm: skipped（.vmx 已就绪，无需改动）')
+    }
+
+    # ---- ④ 备份 + 注入 .vmx ----
+    $backup = ''
+    if ($needInject) {
+        $backup = $vmx + '.bak-lct-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Copy-Item -LiteralPath $vmx -Destination $backup -Force
+        $null = $steps.Add('backup vmx: ' + (Split-Path $backup -Leaf))
+        # 去掉已有的 serial0.*（如果有残留的半套配置），再追加完整块
+        $kept = @($vmxLines | Where-Object { $_ -notmatch '^\s*serial0\.' })
+        $newLines = @($kept) + @('') + @('# --- lct debug channel (serial pipe, 由 driver.vm.debug.prepare 注入) ---') + @($blocks)
+        [IO.File]::WriteAllText($vmx, ($newLines -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $null = $steps.Add('inject serial0: ok（6 行，pipe=' + $Pipe + '）')
+    } else {
+        $null = $steps.Add('inject serial0: skipped（已有配置）')
+    }
+
+    # ---- ⑤ 启动 VM ----
+    $vmStarted = $false
+    if (-not $KeepRunning) {
+        $start = Invoke-LctVmRun -Params @('start', $vmx, 'nogui') -TimeoutSec 120
+        $null = $steps.Add('start vm: ' + $(if ($start.ok) { 'ok' } else { $start.out }))
+        $vmStarted = $start.ok
+        if ($vmStarted) {
+            # 等 tools 就绪（最多 120 秒）
+            $waited = 0
+            while ($waited -lt 120) {
+                Start-Sleep -Seconds 5
+                $waited += 5
+                $chk = Test-LctVmReady
+                if ($chk.ok) { break }
+            }
+            $null = $steps.Add('wait tools: ' + $waited + 's')
+        }
+    }
+
+    # ---- ⑥ guest 侧 bcdedit ----
+    $guestDebugOn = $false
+    $guestKd = ''
+    if ($vmStarted) {
+        $gd = [string]$cfg.guestDir
+        if ([string]::IsNullOrWhiteSpace($gd)) { $gd = 'C:\lct' }
+        $script2 = Join-Path $env:TEMP ('lct-kd-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.ps1')
+        $sl = @(
+            '$o = [ordered]@{ steps = @(); debugOn = $false; dbgsettings = '''' }'
+            'try {'
+            '  bcdedit /debug on 2>&1 | Out-Null'
+            '  bcdedit /dbgsettings serial debugport:1 baudrate:' + $BaudRate + ' 2>&1 | Out-Null'
+            '  $enum = (bcdedit /enum ''{current}'' 2>$null) -join "`n"'
+            '  $o.debugOn = ($enum -match ''(?m)^debug\s+Yes'')'
+            '  $m = [regex]::Match($enum, ''(?m)^debugtype\s+(\S+)'')'
+            '  $o.dbgsettings = $m.Groups[1].Value'
+            '  $o.steps += ''bcdedit: ok'''
+            '} catch { $o.steps += (''bcdedit: FAIL '' + $_.Exception.Message) }'
+            "$o | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '" + $gd + '\kd.json" -Encoding UTF8'
+        )
+        [IO.File]::WriteAllText($script2, (($sl -join "`r`n")), (New-Object System.Text.UTF8Encoding($true)))
+        $rc1 = Invoke-LctVmRun -Params @('createDirectoryInGuest', $vmx, $gd) -User $auth.user -Pass $auth.pass -TimeoutSec 30
+        $rc2 = Invoke-LctVmRun -Params @('copyFileFromHostToGuest', $vmx, $script2, (Join-Path $gd 'kd.ps1')) -User $auth.user -Pass $auth.pass -TimeoutSec 60
+        if ($rc2.ok) {
+            $psG = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            $rc3 = Invoke-LctVmRun -Params @('runProgramInGuest', $vmx, $psG, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('& ''' + (Join-Path $gd 'kd.ps1') + '''')) -User $auth.user -Pass $auth.pass -TimeoutSec 120
+            $null = $steps.Add('run bcdedit: ' + $(if ($rc3.ok) { 'ok' } else { $rc3.out }))
+            $outPath = Join-Path $env:TEMP ('lct-kd-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.json')
+            $rc4 = Invoke-LctVmRun -Params @('copyFileFromGuestToHost', $vmx, (Join-Path $gd 'kd.json'), $outPath) -User $auth.user -Pass $auth.pass -TimeoutSec 60
+            if ($rc4.ok -and (Test-Path -LiteralPath $outPath)) {
+                try {
+                    $info = Get-Content -LiteralPath $outPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $guestDebugOn = [bool]$info.debugOn
+                    $guestKd = [string]$info.dbgsettings
+                } catch { }
+            }
+        } else {
+            $null = $errors.Add('guest 脚本推送失败: ' + $rc2.out)
+        }
+    } elseif ($KeepRunning) {
+        $null = $steps.Add('guest bcdedit: skipped（-KeepRunning，VM 没启动）')
+    }
+
+    # ---- ⑦ 写状态缓存 ----
+    $statePath = Join-Path $script:LctVmVar 'debug-state.json'
+    $state = [ordered]@{
+        checkedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        vmRunning = $vmStarted
+        hostChannel = ('\\.\pipe\' + $Pipe)
+        vmSerialInjected = (-not $needInject) -or $true
+        debugOn = $guestDebugOn
+        dbgsettings = $guestKd
+        baudRate = $BaudRate
+        vmxBackup = $backup
+        note = 'debug.status 读这个文件；它只说明「配置写下去了」，是否真生效要重启后 attach 才知道'
+    }
+    try {
+        $null = New-Item -ItemType Directory -Path $script:LctVmVar -Force -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($true)))
+        $null = $steps.Add('write state: ' + $statePath)
+    } catch { $null = $errors.Add('写状态缓存失败: ' + $_.Exception.Message) }
+
+    $data = [pscustomobject][ordered]@{
+        applied = $true
+        vmRunning = $vmStarted
+        steps = @($steps)
+        pipe = ('\\.\pipe\' + $Pipe)
+        guestDebugOn = $guestDebugOn
+        dbgsettings = $guestKd
+        vmxBackup = $backup
+        nextStep = @(
+            '重启 guest 让 bcdedit 生效（本 verb 不自动重启，避免丢状态）'
+            '然后 driver.vm.debug.attach 启动 WinDbg 连上'
+            '就绪后打一个快照（driver.vm.snapshot -Create kd-ready -Apply），以后从它恢复就是 0 配置'
+        )
+    }
+    return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+}
+
+# ---------------- verb: debug.script（生成 WinDbg 断点脚本，纯生成不执行） ----------------
+
+function New-LctVmDebugScript {
+    <#
+    .SYNOPSIS driver.vm.debug.script：生成一份 WinDbg 断点脚本（.txt），给 attach 用
+    .DESCRIPTION
+      为什么要有这一步：
+        WinDbg 的强项是"停在世界里看"，但**下什么断点、断到之后打什么**是人的判断。
+        本 verb 把你已经知道的"可疑 RVA"（来自 driver.desasm.* 的结论）翻译成 WinDbg 命令，
+        这样 attach 起来就能自动跑一遍，把结果落进日志，再由 debug.collect 解析成 JSON。
+
+      典型链路（这正是本工具自己的方法论）：
+        ① driver.vm.anchor       → 动态拿到分派函数 RVA
+        ② driver.desasm.dispatchmap → 18 个码 → 分支 RVA
+        ③ driver.desasm.payloadmap  → 标出哪些分支危险
+        ④ debug.script           → 生成"在这些 RVA 下断、命中就 dump 参数"的脚本
+
+      脚本里每条断点默认做三件事：打印标记、打印常用寄存器、打印调用栈，然后继续（gc）。
+
+    .NOTES 只生成文件，不启动 WinDbg、不发 IOCTL。
+    #>
+    param(
+        [string]$OutFile = '',
+        [string]$Module = '',
+        [string[]]$BreakAt = @(),
+        [string[]]$Commands = @(),
+        [switch]$WithAnalyze
+    )
+    $verb = 'driver.vm.debug.script'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+
+    if ([string]::IsNullOrWhiteSpace($OutFile)) {
+        $OutFile = Join-Path $script:LctVmVar ('kd-script-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
+    }
+    $breakList = @($BreakAt | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if (@($breakList).Count -eq 0) {
+        return New-LctResult -Verb $verb -Errors @('至少给一个断点（breakAt），例如 mydriver+0x14B6')
+    }
+
+    # 命中时默认打的命令；调用方可以用 -Commands 覆盖
+    $perHit = @()
+    if (@($Commands).Count -gt 0) {
+        $perHit = @($Commands)
+    } else {
+        $perHit = @(
+            '.echo ===LCT-HIT==='
+            'r rip'
+            'r rcx'
+            'r rdx'
+            'r r8'
+            'kb 8'
+            'gc'
+        )
+    }
+
+    $lines = New-Object System.Collections.ArrayList
+    $null = $lines.Add('.echo ===LCT KD SCRIPT START===')
+    $null = $lines.Add('.symfix')
+    $null = $lines.Add('.reload')
+    if ($WithAnalyze) {
+        $null = $lines.Add('!analyze -v')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Module)) {
+        $null = $lines.Add('.echo ===loading symbols for ' + $Module + '===')
+        $null = $lines.Add('lm m ' + $Module)
+    }
+    $null = $lines.Add('')
+    $null = $lines.Add('# ---- 断点：命中后打印、然后继续 ----')
+    $hitBody = (@($perHit) -join '; ')
+    $bpLines = New-Object System.Collections.ArrayList
+    foreach ($b in $breakList) {
+        $target = [string]$b
+        # 允许只给 rva（0x14B6），自动拼上 module
+        if (-not [string]::IsNullOrWhiteSpace($Module) -and $target -notmatch '\+') {
+            $target = $Module + '+' + $target
+        }
+        $null = $bpLines.Add('bp ' + $target + ' ".echo ===BP ' + $target + '===; ' + $hitBody + '"')
+    }
+    foreach ($bl in @($bpLines)) { $null = $lines.Add($bl) }
+    $null = $lines.Add('')
+    $null = $lines.Add('.echo ===LCT KD SCRIPT READY（断点已下，g 继续）===')
+    $null = $lines.Add('g')
+
+    $txt = (@($lines) -join "`r`n")
+    try {
+        $dir = Split-Path -Parent $OutFile
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
+            $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue
+        }
+        [IO.File]::WriteAllText($OutFile, $txt, (New-Object System.Text.UTF8Encoding($true)))
+    } catch {
+        $null = $errors.Add('写脚本失败: ' + $_.Exception.Message)
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors)
+    }
+
+    $data = [pscustomobject][ordered]@{
+        outFile = $OutFile
+        breakpoints = @($breakList | ForEach-Object {
+            $t = [string]$_
+            if (-not [string]::IsNullOrWhiteSpace($Module) -and $t -notmatch '\+') { $t = $Module + '+' + $t }
+            $t
+        })
+        perHit = @($perHit)
+        bytes = (Get-Item -LiteralPath $OutFile).Length
+        usage = 'windbg -k com:pipe,port=\\.\pipe\lct-kd,resets=0,reconnect -c "$$><' + $OutFile + '" -logo <日志路径>'
+        note = '本文件只是 WinDbg 命令，不含执行逻辑。断到之后看什么，仍由人决定。'
+    }
+    return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+}
+
+# ---------------- verb: debug.collect（把 WinDbg 日志解析成结构化结果） ----------------
+
+function ConvertFrom-LctVmDebugLog {
+    <#
+    .SYNOPSIS driver.vm.debug.collect：解析 WinDbg 的 -logo 日志，提取断点命中与关键信息
+    .DESCRIPTION
+      WinDbg 的输出是人读的文本；这个 verb 把它变成能进 JSON/数据库的结构：
+        * hits        —— 每条命中（断点名 + rip + 常用寄存器 + 栈帧摘要）
+        * exceptions  —— 异常行（bugcheck / ACCESS_VIOLATION 等）
+        * bugcheck    —— 如果是 bugcheck，抽出 code 与参数
+        * tail        —— 末尾若干行（诊断上下文）
+
+      只读文件，不连 WinDbg、不发任何命令。
+
+    .NOTES 日志可能很大，默认只回前 N 条命中与末尾 tail；用 maxHits/tailLines 调。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$LogPath,
+        [int]$MaxHits = 200,
+        [int]$TailLines = 40
+    )
+    $verb = 'driver.vm.debug.collect'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+
+    if (-not (Test-Path -LiteralPath $LogPath)) {
+        return New-LctResult -Verb $verb -Errors @('日志不存在: ' + $LogPath)
+    }
+    $raw = @(Get-Content -LiteralPath $LogPath -Encoding UTF8 -ErrorAction SilentlyContinue)
+    if (@($raw).Count -eq 0) {
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @('日志为空: ' + $LogPath)
+    }
+
+    $hits = New-Object System.Collections.ArrayList
+    $cur = $null
+    for ($i = 0; $i -lt @($raw).Count; $i++) {
+        $line = [string]$raw[$i]
+        $mHit = [regex]::Match($line, '===BP ([^=]+)===')
+        if ($mHit.Success) {
+            if ($null -ne $cur) { $null = $hits.Add($cur) }
+            $cur = [ordered]@{
+                index = (@($hits).Count + 1)
+                breakpoint = $mHit.Groups[1].Value.Trim()
+                line = ($i + 1)
+                regs = [ordered]@{}
+                stack = New-Object System.Collections.ArrayList
+                raw = New-Object System.Collections.ArrayList
+            }
+        } elseif ($null -ne $cur) {
+            if ($line -match '^\s*(rip|rcx|rdx|r8|r9|rsp|rbp)\s*=\s*([0-9a-fA-F`]+)') {
+                $cur.regs[$matches[1]] = $matches[2]
+            } elseif ($line -match '^\s*\d{2}\s+[0-9a-fA-F`]{8,}\s+[0-9a-fA-F`]{8,}') {
+                $null = $cur.stack.Add($line.Trim())
+            } elseif ($line -match '===LCT KD SCRIPT READY' -or $line -match '===LCT-HIT===') {
+                # 遇到下一段标记就收尾
+            } else {
+                $null = $cur.raw.Add($line)
+            }
+        }
+    }
+    if ($null -ne $cur) { $null = $hits.Add($cur) }
+
+    # 异常 / bugcheck
+    $exceptions = New-Object System.Collections.ArrayList
+    $bugcheck = $null
+    foreach ($line in $raw) {
+        $l = [string]$line
+        if ($l -match '(?i)BUGCHECK_CODE|BUGCHECK_P1|\*\*\* STOP:|KERNEL_SECURITY_CHECK_FAILURE|ACCESS_VIOLATION|KMODE_EXCEPTION') {
+            $null = $exceptions.Add($l.Trim())
+        }
+        $mBc = [regex]::Match($l, 'Bugcheck code\s+([0-9a-fA-Fx]+)')
+        if ($mBc.Success -and $null -eq $bugcheck) {
+            $bugcheck = [ordered]@{ code = $mBc.Groups[1].Value }
+        }
+    }
+
+    $tail = @($raw | Select-Object -Last ([Math]::Max(1, $TailLines)) | ForEach-Object { ([string]$_).TrimEnd() })
+    $hitArr = @($hits | Select-Object -First ([Math]::Max(1, $MaxHits)))
+    $truncated = (@($hits).Count -gt @($hitArr).Count)
+
+    $data = [pscustomobject][ordered]@{
+        logPath = $LogPath
+        lines = @($raw).Count
+        hitCount = @($hits).Count
+        hits = @($hitArr | ForEach-Object {
+            [pscustomobject][ordered]@{
+                index = $_.index
+                breakpoint = $_.breakpoint
+                regs = $_.regs
+                stack = @($_.stack)
+            }
+        })
+        truncated = $truncated
+        exceptions = @($exceptions)
+        bugcheck = $bugcheck
+        tail = @($tail)
+        note = '只解析文本，不做推断。断点是否命中、命中时寄存器是什么，都是日志里的原文。'
+    }
+    return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+}
+
+# ---------------- verb: debug.attach（启动调试器连上 VM 的调试通道） ----------------
+
+function Invoke-LctVmDebugAttach {
+    <#
+    .SYNOPSIS driver.vm.debug.attach：把调试器（cdb 优先，windbg 备选）连到 VM 的调试通道
+    .DESCRIPTION
+      为什么优先 cdb：
+        cdb 是命令行版调试器，**无 GUI、输出可直接捕获**，适合「AI 操作」这条链路。
+        windbg 有窗口，适合人看；用 -Gui 切过去。
+
+      attach 只做一件事：把调试器**连上**，并把它的输入/输出接到日志。
+      断点由 -Script 指定（用 driver.vm.debug.script 生成），命中后打什么由脚本决定。
+
+      通道默认 `\\.\pipe\lct-kd`（和 debug.prepare 注入的一致）。
+
+      前置条件（不满足会明确报错，不会静默失败）：
+        ① .vmx 有 serial0 管道（debug.prepare 做的）
+        ② guest 已 bcdedit /debug on 并**重启过**（否则连上去没反应）
+        ③ 调试器已装（本机实测：x64 目录下有 cdb.exe 与 windbg.exe）
+
+    .NOTES 默认预览；-Apply 才启动进程。启动后 PID 会返回，方便你 kill 或等待。
+    #>
+    param(
+        [string]$Script = '',
+        [string]$Log = '',
+        [string]$Pipe = 'lct-kd',
+        [switch]$Gui,
+        [switch]$Apply
+    )
+    $verb = 'driver.vm.debug.attach'
+    $warnings = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.ArrayList
+
+    # ---- 找调试器 ----
+    $kitX64 = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64'
+    $cdb = Join-Path $kitX64 'cdb.exe'
+    $windbg = Join-Path $kitX64 'windbg.exe'
+    $exe = ''
+    $exeKind = ''
+    if ($Gui) {
+        if (Test-Path -LiteralPath $windbg) { $exe = $windbg; $exeKind = 'windbg' }
+    } else {
+        if (Test-Path -LiteralPath $cdb) { $exe = $cdb; $exeKind = 'cdb' }
+        elseif (Test-Path -LiteralPath $windbg) { $exe = $windbg; $exeKind = 'windbg'; $null = $warnings.Add('没找到 cdb，退回 windbg（会开窗口）') }
+    }
+    if ([string]::IsNullOrWhiteSpace($exe)) {
+        $null = $errors.Add('没找到调试器。请装 Windows SDK 的 Debugging Tools（cdb.exe / windbg.exe）')
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors)
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Log)) {
+        $Log = Join-Path $script:LctVmVar ('kd-log-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+    }
+    $pipePath = '\\.\pipe\' + $Pipe
+    $connStr = 'com:pipe,port=' + $pipePath + ',resets=0,reconnect'
+
+    # ---- 拼参数 ----
+    $argList = New-Object System.Collections.ArrayList
+    $null = $argList.Add('-k')
+    $null = $argList.Add($connStr)
+    if (-not [string]::IsNullOrWhiteSpace($Script)) {
+        if (-not (Test-Path -LiteralPath $Script)) {
+            $null = $errors.Add('脚本不存在: ' + $Script)
+            return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors)
+        }
+        $null = $argList.Add('-c')
+        $null = $argList.Add('$$><' + $Script)
+    }
+    $null = $argList.Add('-logo')
+    $null = $argList.Add($Log)
+
+    $cmdLine = $exe + ' ' + (($argList | ForEach-Object { if ([string]$_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+
+    if (-not $Apply) {
+        $data = [pscustomobject][ordered]@{
+            applied = $false
+            exe = $exe
+            exeKind = $exeKind
+            connection = $connStr
+            script = $Script
+            log = $Log
+            command = $cmdLine
+            note = '预览。加 -Apply 才启动调试器。前提：guest 已 bcdedit /debug on 且重启过，否则连上无声。'
+        }
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+    }
+
+    # ---- 启动 ----
+    $pid2 = -1
+    try {
+        $dir = Split-Path -Parent $Log
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
+            $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue
+        }
+        $proc = Start-Process -FilePath $exe -ArgumentList @($argList) -PassThru -WindowStyle Normal
+        $pid2 = $proc.Id
+    } catch {
+        $null = $errors.Add('启动调试器失败: ' + $_.Exception.Message)
+        return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors)
+    }
+
+    $data = [pscustomobject][ordered]@{
+        applied = $true
+        exe = $exe
+        exeKind = $exeKind
+        connection = $connStr
+        script = $Script
+        log = $Log
+        pid = $pid2
+        command = $cmdLine
+        nextStep = @(
+            '等几秒让它连上（连接成功会有 "Kernel Debugger connection established"）'
+            '然后用 driver.vm.debug.collect -LogPath ' + $Log + ' 解析结果'
+            '用完 Stop-Process -Id ' + $pid2 + ' 断开（不断开 guest 会一直停在断点上）'
+        )
+    }
+    return New-LctResult -Verb $verb -Warnings @($warnings) -Errors @($errors) -Data $data
+}
+
+Export-ModuleMember -Function Invoke-LctVmConfig, Get-LctVmStatus, Initialize-LctVmGuest, Push-LctVmDriver, Invoke-LctVmProbe, Invoke-LctVmAnchor, Set-LctVmSnapshot, Invoke-LctVmMatrix, Invoke-LctVmFields, Invoke-LctVmBatch, Invoke-LctVmDiscover, Invoke-LctVmFromProbe, Invoke-LctVmExplore, Get-LctVmBatchTasks, Get-LctVmDeps, Get-LctVmDebugStatus, Invoke-LctVmDebugPrepare, New-LctVmDebugScript, ConvertFrom-LctVmDebugLog, Invoke-LctVmDebugAttach

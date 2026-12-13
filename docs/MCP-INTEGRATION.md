@@ -5,7 +5,7 @@
 
 > **本项目的主入口是 MCP，不是 UI。**
 >
-> 引擎（88 个 verb）→ MCP 服务器（4 个工具）→ 任意 MCP 宿主（DSH / Claude Desktop / Cursor / 自己写的程序）。
+> 引擎（94 个 verb）→ MCP 服务器（4 个工具）→ 任意 MCP 宿主（DSH / Claude Desktop / Cursor / 自己写的程序）。
 >
 > 这份文档给你**怎么接**，以及**一个会让它崩溃的坑**。
 
@@ -79,7 +79,7 @@ DSH 的 MCP 客户端是 `@deepseek-ai/dsh-mcp-client`，配置写在 profile �
 **加一段 `- insert:`**：
 
 ```yaml
-# ── LocalConfigTool（BYOVD 驱动分析 + 系统配置，88 个 verb / 4 个 MCP 工具）──
+# ── LocalConfigTool（BYOVD 驱动分析 + 系统配置，94 个 verb / 4 个 MCP 工具）──
 - insert:
     - id: mcp-localconfig
       name: '@deepseek-ai/dsh-mcp-client'
@@ -90,12 +90,12 @@ DSH 的 MCP 客户端是 `@deepseek-ai/dsh-mcp-client`，配置写在 profile �
           - -ExecutionPolicy
           - Bypass
           - -File
-          - C:\Users\时\Desktop\LocalConfigTool\tools\McpServer.ps1
+          - <项目根>\tools\McpServer.ps1
 ```
 
 **注意**：
 - **`command` 必须是 `pwsh.exe`**（见第二节）
-- 路径含中文（`C:\Users\时\...`）**实测没问题**（Node 走 UTF-8）
+- 路径含中文（`C:\Users\<you>\...`）**实测没问题**（Node 走 UTF-8）
 - 改完 `cordis.patch.yml` 需要重启 DSH（或按 profile 热加载机制）
 
 ---
@@ -111,7 +111,7 @@ DSH 的 MCP 客户端是 `@deepseek-ai/dsh-mcp-client`，配置写在 profile �
       "command": "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
       "args": [
         "-NoProfile", "-ExecutionPolicy", "Bypass",
-        "-File", "C:\\Users\\时\\Desktop\\LocalConfigTool\\tools\\McpServer.ps1"
+        "-File", "<项目根>\\tools\\McpServer.ps1"
       ]
     }
   }
@@ -147,14 +147,14 @@ const r = await client.callTool({ name: 'lct_status', arguments: {} });
 
 | 工具 | 作用 | 为什么需要它 |
 |---|---|---|
-| `lct_manifest` | 能力清单：88 个 verb 的 `mutating` / `needsElevation` / `blockedNow` + 预置流程 + 安全规则 | **AI 先调它才知道"现在能做什么"** |
+| `lct_manifest` | 能力清单：94 个 verb 的 `mutating` / `needsElevation` / `blockedNow` + 预置流程 + 安全规则 | **AI 先调它才知道"现在能做什么"** |
 | `lct_status` | 权限画像：`isAdmin` / `integrityLevel` / `canLoadDriver` | 判断"该不该尝试需要管理员的动作" |
 | `lct_plan` | 一句话目标 → 有序步骤 + 为第一个写步骤发一次性确认短语 | **顺序不能猜**（比如提权必须在加载驱动之前） |
 | `lct_call` | 执行 verb；`mutating` + `apply=true` **必须**带人给的 `confirm` 短语 | **人在回路**的唯一落点 |
 
-**为什么不是"把 88 个 verb 全暴露成 88 个工具"**：
+**为什么不是"把 94 个 verb 全暴露成 94 个工具"**：
 
-MCP 宿主会把每个工具的 schema 塞进上下文。88 个 verb ≈ 几万 token ——
+MCP 宿主会把每个工具的 schema 塞进上下文。94 个 verb ≈ 几万 token ——
 **对"改代码"这类任务，工具清单会挤爆上下文**。
 
 所以设计成 **4 个工具 + 渐进披露**：
@@ -164,13 +164,13 @@ AI 先 `lct_manifest` 拿到清单（**它自己决定要不要读全**），再
 
 ## 六、为什么"UI 不是必需的"
 
-这个项目有 3 个入口，**优先级应该是**：
+这个项目有 2 个入口，**优先级应该是**：
 
 | 入口 | 定位 | 必要性 |
 |---|---|---|
 | **MCP** | **主入口** —— 被 DSH / Claude / Cursor / 任何程序集成 | **核心** |
 | 命令行（`engine.cmd`） | 调试 / 脚本 / CI | 必要（测试靠它） |
-| **Java UI** | **可选** —— 给"想看图"的人 | **可降级** |
+| ~~**Java UI**~~ | ~~可选~~ —— 已于 2026-12-13 移除（MCP 是唯一入口） | 已删除 |
 
 **理由**：
 
@@ -201,7 +201,7 @@ node mcp-compat-test.mjs
 # 用 .NET 的 ProcessStartInfo（这个方式 powershell.exe 也能跑，因为不是 node spawn）
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = 'pwsh.exe'
-$psi.Arguments = '-NoProfile -File "C:\Users\时\Desktop\LocalConfigTool\tools\McpServer.ps1"'
+$psi.Arguments = '-NoProfile -File "<项目根>\tools\McpServer.ps1"'
 $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true

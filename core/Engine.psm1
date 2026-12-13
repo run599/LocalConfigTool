@@ -224,6 +224,18 @@ $script:LctVerbTable += @(
         [pscustomobject]@{ name = 'sha256'; type = 'string'; required = $false }
         [pscustomobject]@{ name = 'name'; type = 'string'; required = $false }
     ) },
+        [pscustomobject]@{ verb = 'samples.hunt'; summary = '多源收集 .sys（目录/DriverStore/exe 内嵌），按接口判据筛出传统 IOCTL 驱动：写 DriverObject+0xE0 且写 +0x68 = ioctl（强），只 +0xE0 = 弱，只 +0x68 = WDM，都没有 = WDDM/NDIF（跳过）。纯静态，不加载驱动、不发 IOCTL'; mutating = $false; args = @(
+            [pscustomobject]@{ name = 'dir'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'recurse'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'fromExe'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'driverStore'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'months'; type = 'int'; required = $false }
+            [pscustomobject]@{ name = 'requireIoctl'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'excludeMicrosoft'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'novelOnly'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'maxFiles'; type = 'int'; required = $false }
+            [pscustomobject]@{ name = 'outDir'; type = 'string'; required = $false }
+        ) },
     [pscustomobject]@{ verb = 'ai.manifest'; summary = 'AI 机器可读清单：全部 verb（mutating / needsElevation / blockedNow）+ 预置流程 + 安全规则（只读）'; mutating = $false; args = @() },
             [pscustomobject]@{ verb = 'ai.translate'; summary = '把大白话翻成 goal：支持 Ollama / OpenAI 兼容（DeepSeek/Kimi/智谱…）/ Anthropic；只翻译不执行，连不上会明确报错'; mutating = $false; args = @(
         [pscustomobject]@{ name = 'text'; type = 'string'; required = $true }
@@ -290,8 +302,10 @@ $script:LctVerbTable += @(
             [pscustomobject]@{ name = 'clearPassword'; type = 'bool'; required = $false }
         ) }
     [pscustomobject]@{ verb = 'driver.vm.status'; summary = 'VM 是否在跑 / Tools 状态 / 快照列表 / guest 环境（只读）'; mutating = $false; args = @() }
-    [pscustomobject]@{ verb = 'driver.vm.prepare'; summary = '一次性准备 guest：建工作目录 + Defender 排除 + 报告 testsigning'; mutating = $true; args = @(
+    [pscustomobject]@{ verb = 'driver.vm.prepare'; summary = '一次性准备 guest：建目录 + Defender 排除 + （-Witness 采集 AV 状态/事件，-Clean 关实时保护）+ 报告 testsigning'; mutating = $true; args = @(
             [pscustomobject]@{ name = 'skipDefender'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'witness'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'clean'; type = 'bool'; required = $false }
         ) }
     [pscustomobject]@{ verb = 'driver.vm.push'; summary = '把 .sys 与探测脚本送进 guest（默认预览，-Apply 才复制）'; mutating = $true; args = @(
             [pscustomobject]@{ name = 'path'; type = 'string'; required = $true }
@@ -319,6 +333,29 @@ $script:LctVerbTable += @(
             [pscustomobject]@{ name = 'revertTo'; type = 'string'; required = $false }
             [pscustomobject]@{ name = 'list'; type = 'bool'; required = $false }
         ) }
+    [pscustomobject]@{ verb = 'driver.vm.debug.status'; summary = 'VM 内核调试（WinDbg 双机）就绪到哪一步：.vmx 有没有通道 / guest 有没有开 debug（只读）'; mutating = $false; args = @() }
+    [pscustomobject]@{ verb = 'driver.vm.debug.prepare'; summary = '把 VM 配成 WinDbg 双机调试就绪（改 .vmx 加串口管道 + guest bcdedit，改前备份；默认预览）'; mutating = $true; args = @(
+            [pscustomobject]@{ name = 'pipe'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'baudRate'; type = 'int'; required = $false }
+            [pscustomobject]@{ name = 'keepRunning'; type = 'bool'; required = $false }
+        ) }
+    [pscustomobject]@{ verb = 'driver.vm.debug.script'; summary = '生成 WinDbg 断点脚本（把 desasm 得到的可疑 RVA 翻译成 bp 命令 + 命中打印）'; mutating = $false; args = @(
+            [pscustomobject]@{ name = 'outFile'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'module'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'breakAt'; type = 'string'; required = $true }
+            [pscustomobject]@{ name = 'withAnalyze'; type = 'bool'; required = $false }
+        ) }
+    [pscustomobject]@{ verb = 'driver.vm.debug.collect'; summary = '解析 WinDbg 的 -logo 日志：断点命中（寄存器/栈）、异常、bugcheck（只读文件）'; mutating = $false; args = @(
+            [pscustomobject]@{ name = 'logPath'; type = 'string'; required = $true }
+            [pscustomobject]@{ name = 'maxHits'; type = 'int'; required = $false }
+            [pscustomobject]@{ name = 'tailLines'; type = 'int'; required = $false }
+        ) }
+    [pscustomobject]@{ verb = 'driver.vm.debug.attach'; summary = '启动调试器（cdb 优先，无 GUI）连到 VM 调试通道；可带断点脚本 + 日志路径（默认预览）'; mutating = $true; args = @(
+            [pscustomobject]@{ name = 'script'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'log'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'pipe'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'gui'; type = 'bool'; required = $false }
+        ) }
     [pscustomobject]@{ verb = 'driver.vm.matrix'; summary = '把 ctl.variants 的变异逐个送进 VM 跑完整个矩阵（每条独立超时；崩了就停）'; mutating = $true; args = @(
             [pscustomobject]@{ name = 'profile'; type = 'string'; required = $true }
             [pscustomobject]@{ name = 'action'; type = 'string'; required = $true }
@@ -329,6 +366,8 @@ $script:LctVerbTable += @(
             [pscustomobject]@{ name = 'codes'; type = 'string'; required = $false }
             [pscustomobject]@{ name = 'maxCodes'; type = 'int'; required = $false }
             [pscustomobject]@{ name = 'payloadMap'; type = 'string'; required = $false }
+            [pscustomobject]@{ name = 'planOnly'; type = 'bool'; required = $false }
+            [pscustomobject]@{ name = 'outPlan'; type = 'string'; required = $false }
         ) }
     [pscustomobject]@{ verb = 'driver.vm.fields'; summary = '差分探测：逐块改 payload，推 in 字段布局（哪些偏移有效、多宽；语义仍需人工命名）'; mutating = $true; args = @(
             [pscustomobject]@{ name = 'ioctl'; type = 'string'; required = $true }
@@ -800,7 +839,9 @@ function Invoke-LctEngine {
             }
             'driver.vm.prepare' {
                 $pSkipDef = ConvertTo-LctBool (Get-LctArgValue $a 'skipDefender')
-                return Use-LctModuleReturn -Verb $Verb -R (Initialize-LctVmGuest -SkipDefender:$pSkipDef -Apply:$Apply)
+                $pWitness = ConvertTo-LctBool (Get-LctArgValue $a 'witness')
+                $pClean = ConvertTo-LctBool (Get-LctArgValue $a 'clean')
+                return Use-LctModuleReturn -Verb $Verb -R (Initialize-LctVmGuest -SkipDefender:$pSkipDef -Witness:$pWitness -Clean:$pClean -Apply:$Apply)
             }
             'driver.vm.push' {
                 $pVmPath = [string](Get-LctArgValue $a 'path')
@@ -836,6 +877,42 @@ function Invoke-LctEngine {
                 $sList = ConvertTo-LctBool (Get-LctArgValue $a 'list')
                 return Use-LctModuleReturn -Verb $Verb -R (Set-LctVmSnapshot -Create $sCreate -RevertTo $sRevert -List:$sList -Apply:$Apply)
             }
+            'driver.vm.debug.status' {
+                return Use-LctModuleReturn -Verb $Verb -R (Get-LctVmDebugStatus)
+            }
+            'driver.vm.debug.prepare' {
+                $dpPipe = [string](Get-LctArgValue $a 'pipe')
+                if ([string]::IsNullOrWhiteSpace($dpPipe)) { $dpPipe = 'lct-kd' }
+                $dpBaud = 115200
+                try { $dbb = Get-LctArgValue $a 'baudRate'; if ($null -ne $dbb -and [string]$dbb -ne '') { $dpBaud = [int]$dbb } } catch { }
+                $dpKeep = ConvertTo-LctBool (Get-LctArgValue $a 'keepRunning')
+                return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctVmDebugPrepare -Apply:$Apply -Pipe $dpPipe -BaudRate $dpBaud -KeepRunning:$dpKeep)
+            }
+            'driver.vm.debug.script' {
+                $dsOut = [string](Get-LctArgValue $a 'outFile')
+                $dsMod = [string](Get-LctArgValue $a 'module')
+                $dsBrk = Get-LctArgValue $a 'breakAt'
+                $dsArr = @()
+                if ($dsBrk -is [array]) { $dsArr = @($dsBrk) } elseif ($null -ne $dsBrk -and [string]$dsBrk -ne '') { $dsArr = @([string]$dsBrk) }
+                $dsAnalyze = ConvertTo-LctBool (Get-LctArgValue $a 'withAnalyze')
+                return Use-LctModuleReturn -Verb $Verb -R (New-LctVmDebugScript -OutFile $dsOut -Module $dsMod -BreakAt $dsArr -WithAnalyze:$dsAnalyze)
+            }
+            'driver.vm.debug.collect' {
+                $dcLog = [string](Get-LctArgValue $a 'logPath')
+                $dcMax = 200
+                try { $dcx = Get-LctArgValue $a 'maxHits'; if ($null -ne $dcx -and [string]$dcx -ne '') { $dcMax = [int]$dcx } } catch { }
+                $dcTail = 40
+                try { $dcy = Get-LctArgValue $a 'tailLines'; if ($null -ne $dcy -and [string]$dcy -ne '') { $dcTail = [int]$dcy } } catch { }
+                return Use-LctModuleReturn -Verb $Verb -R (ConvertFrom-LctVmDebugLog -LogPath $dcLog -MaxHits $dcMax -TailLines $dcTail)
+            }
+            'driver.vm.debug.attach' {
+                $daScript = [string](Get-LctArgValue $a 'script')
+                $daLog = [string](Get-LctArgValue $a 'log')
+                $daPipe = [string](Get-LctArgValue $a 'pipe')
+                if ([string]::IsNullOrWhiteSpace($daPipe)) { $daPipe = 'lct-kd' }
+                $daGui = ConvertTo-LctBool (Get-LctArgValue $a 'gui')
+                return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctVmDebugAttach -Script $daScript -Log $daLog -Pipe $daPipe -Gui:$daGui -Apply:$Apply)
+            }
             'driver.vm.matrix' {
                 $mProf = [string](Get-LctArgValue $a 'profile')
                 $mAct = [string](Get-LctArgValue $a 'action')
@@ -850,7 +927,9 @@ function Invoke-LctEngine {
                 $mxPm = [string](Get-LctArgValue $a 'payloadMap')
                 $mxMaxCodes = 64
                 try { $mxc = Get-LctArgValue $a 'maxCodes'; if ($null -ne $mxc -and [string]$mxc -ne '') { $mxMaxCodes = [int]$mxc } } catch { $mxMaxCodes = 64 }
-                return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctVmMatrix -Profile $mProf -Action $mAct -Levels $mLv -MaxVariants $mMax -PerVariantTimeoutSec $mTo -GuestSys $mSys -Codes $mxCodes -MaxCodes $mxMaxCodes -PayloadMap $mxPm -Apply:$Apply)
+                $mxPlan = ConvertTo-LctBool (Get-LctArgValue $a 'planOnly')
+                $mxOutPlan = [string](Get-LctArgValue $a 'outPlan')
+                return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctVmMatrix -Profile $mProf -Action $mAct -Levels $mLv -MaxVariants $mMax -PerVariantTimeoutSec $mTo -GuestSys $mSys -Codes $mxCodes -MaxCodes $mxMaxCodes -PayloadMap $mxPm -PlanOnly:$mxPlan -OutPlan $mxOutPlan -Apply:$Apply)
             }
             'driver.vm.fields' {
                 $fIoctl = [string](Get-LctArgValue $a 'ioctl')
@@ -949,6 +1028,15 @@ function Invoke-LctEngine {
                 $ssha = [string](Get-LctArgValue $a 'sha256')
                 $sname = [string](Get-LctArgValue $a 'name')
                 return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctSampleGet -Id $sid -Url $surl -Sha256 $ssha -Name $sname -Apply:$Apply)
+            }
+            'samples.hunt' {
+                $hDir = [string](Get-LctArgValue $a 'dir')
+                $hOut = [string](Get-LctArgValue $a 'outDir')
+                $hMonths = 0
+                try { $x = Get-LctArgValue $a 'months'; if ($null -ne $x -and [string]$x -ne '') { $hMonths = [int]$x } } catch { $hMonths = 0 }
+                $hMax = 300
+                try { $x2 = Get-LctArgValue $a 'maxFiles'; if ($null -ne $x2 -and [string]$x2 -ne '') { $hMax = [int]$x2 } } catch { $hMax = 300 }
+                return Use-LctModuleReturn -Verb $Verb -R (Invoke-LctSampleHunt -Dir $hDir -Recurse:(ConvertTo-LctBool (Get-LctArgValue $a 'recurse')) -FromExe:(ConvertTo-LctBool (Get-LctArgValue $a 'fromExe')) -DriverStore:(ConvertTo-LctBool (Get-LctArgValue $a 'driverStore')) -Months $hMonths -RequireIoctl:(ConvertTo-LctBool (Get-LctArgValue $a 'requireIoctl')) -ExcludeMicrosoft:(ConvertTo-LctBool (Get-LctArgValue $a 'excludeMicrosoft')) -NovelOnly:(ConvertTo-LctBool (Get-LctArgValue $a 'novelOnly')) -MaxFiles $hMax -OutDir $hOut)
             }
             'ai.manifest' { return Use-LctModuleReturn -Verb $Verb -R (Get-LctAiManifest) }
                                     'ai.translate' {

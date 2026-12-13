@@ -28,6 +28,17 @@ $ProgressPreference = 'SilentlyContinue'
 
 if ($VarDir) { $env:LCT_VAR_DIR = $VarDir }
 if ($PluginRoot) { $env:LCT_PLUGIN_ROOT = $PluginRoot }
+
+# ---- 临时目录兜底（2026-12-13）--------------------------------------------
+# 某些机器上 TMP=C:\Temp 会拒绝 csc/Add-Type 往子目录写 DLL（症状：CS0016 拒绝访问），
+# 导致所有依赖 Add-Type 的门禁整套误红。统一改用项目内 var\tmp（.gitignore 已排除）。
+try {
+    $__lctTmp = Join-Path (Split-Path -Parent $PSScriptRoot) 'var\tmp'
+    if (-not (Test-Path -LiteralPath $__lctTmp)) { $null = New-Item -ItemType Directory -Path $__lctTmp -Force }
+    $env:TMP = $__lctTmp
+    $env:TEMP = $__lctTmp
+} catch { }
+# ---------------------------------------------------------------------------
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 Import-Module (Join-Path $PSScriptRoot 'Engine.psm1') -Force

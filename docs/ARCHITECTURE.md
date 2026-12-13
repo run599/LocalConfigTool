@@ -10,7 +10,7 @@
 
 ```
 ┌──────────────────────────────────────────────┐
-│ 前端 ui\ConfigUI.ps1（WinForms）             │  只做：渲染 JSON / 收集输入 / 显示 changes
+│ MCP (stdio) / engine.cmd                     │  只做：发 verb / 收 JSON
 │   · 无任何后端逻辑                           │  所有动作 → 调引擎 CLI
 └───────────────┬──────────────────────────────┘
                 │  子进程调用：-Verb X -ArgsFile <json文件> [-Apply] -Out json
@@ -41,7 +41,7 @@
 | **基础** | `Logging` `Backup` `Registry` `Accounts` `Plugins` `PluginSdk` `Samples` | 公共底座 + 第一段（提权插件） |
 | **监控/策略** | `Processes` `Wdac` `Capabilities` `WatchHost` | 进程监控、IFEO 阻断、WDAC 策略、权限画像 |
 | **驱动（实体机）** | `Drivers` `DriverProfiles` `DriverMap` `DriverAudit` | 加载/卸载、profile、设备对象图、静态分诊 |
-| **驱动（VM 沙箱）** | `DriverVm` `DriverProbe` | **VM 内实测**：变异矩阵、差分探测、全自动探索 |
+| **驱动（VM 沙箱）** | `DriverVm` `DriverProbe` | **VM 内实测**：变异矩阵、差分探测、全自动探索；**VM 内核调试编排**（改 .vmx 串口管道 + guest bcdedit + 启动 cdb + 解析日志） |
 
 ### 1.2 驱动层的依赖方向（单向）
 

@@ -3632,6 +3632,7 @@ function Get-LctPrfJumpTable {
     if ($rz -eq '') {
         $sw.Stop(); $res.ms = $sw.ElapsedMilliseconds; $res.ok = $true
         $res.degraded = $true; $res.hit = $true
+        $res.base = '?'   # 显式未知：降级时绝不猜基址（调用方据此判断）
         $res.reason = '无 rizin：只能确认存在跳转表结构，无法精确读基址/范围'
         return [pscustomobject]$res
     }
@@ -3825,7 +3826,7 @@ function Get-LctPrfFunctionDisasm {
     if ($mCmp.Success) {
         $imm = [Convert]::ToInt64($mCmp.Groups[1].Value, 16)
         $features.cmpImm = ('0x' + $imm.ToString('X'))
-        $features.tableSize = [int]($imm + 1)
+        $features.tableSize = [int64]($imm + 1)
         if ($null -ne $features.ioctlBase) {
             $bVal = [Convert]::ToInt64([string]$features.ioctlBase, 16)
             $features.ioctlRange = ('0x' + $bVal.ToString('X') + '..0x' + ($bVal + $imm).ToString('X'))
@@ -4061,7 +4062,7 @@ function Get-LctPrfBranchParams {
     $res = [ordered]@{
         ok = $false; path = ''; imageBase = ''; branchRva = ''; branchVa = ''
         inSizeRequired = 0; inSizeCheck = ''; inBufferReg = $InBufferReg
-        reads = @(); writes = @(); calls = @(); nullChecks = @(); calcWrites = @(); calcReads = @(); dangerous = $false
+        reads = @(); writes = @(); calls = @(); nullChecks = @(); calcWrites = @(); calcReads = @(); privileged = @(); severity = ''; dangerous = $false
         requirements = @(); reason = ''; ms = 0
     }
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -4128,6 +4129,14 @@ function Get-LctPrfBranchParams {
     $nullChecks = New-Object System.Collections.ArrayList
     $calcWrites = New-Object System.Collections.ArrayList
     $calcReads = New-Object System.Collections.ArrayList
+    $privHits = New-Object System.Collections.ArrayList
+    $privTable = @{
+        wrmsr = 'critical'; rdmsr = 'high';   cli = 'critical'; sti = 'high'
+        hlt = 'critical';   lgdt = 'critical'; lidt = 'critical'; lldt = 'high'
+        ltr = 'high';       invlpg = 'medium'; out = 'high';       'in' = 'medium'
+        wrpkru = 'high';    rdpkru = 'medium'; swapgs = 'medium'
+        vmcall = 'critical'; vmlaunch = 'critical'; invept = 'high'; invvpid = 'high'
+    }
     $requirements = New-Object System.Collections.ArrayList
     $inSize = 0
     $inSizeCheck = ''
@@ -4200,6 +4209,11 @@ function Get-LctPrfBranchParams {
             $null = $calcReads.Add([pscustomobject][ordered]@{ atAddress = $ins.address; base = $mCalcR.Groups[1].Value; index = $mCalcR.Groups[2].Value; text = $ins.text })
         }
 
+        # 2026-11-17：特权指令检测（安全判定核心；之前只看 [reg+reg] 写和 call，漏了指令级能力）
+        if ($privTable.ContainsKey($mn)) {
+            $null = $privHits.Add([pscustomobject][ordered]@{ mnemonic = $mn; atAddress = $ins.address; level = [string]$privTable[$mn] })
+        }
+
         # call
         if ($mn -eq 'call') {
             if ($op -match '^(0x[0-9a-f]+)$') { $null = $calls.Add([pscustomobject][ordered]@{ target = $matches[1]; kind = 'internal' }) }
@@ -4264,7 +4278,15 @@ function Get-LctPrfBranchParams {
     $res.nullChecks = @($nullChecks)
     $res.calcWrites = @($calcWrites)
     $res.calcReads = @($calcReads)
-    $res.dangerous = (@($calcWrites).Count -gt 0)
+    $res.privileged = @($privHits | Sort-Object mnemonic -Unique)
+    $sevRank = @{ '' = 0; medium = 1; high = 2; critical = 3 }
+    $severity = ''
+    if (@($calcWrites).Count -gt 0) { $severity = 'critical' }
+    foreach ($ph in @($privHits)) {
+        if ($sevRank[[string]$ph.level] -gt $sevRank[$severity]) { $severity = [string]$ph.level }
+    }
+    $res.severity = $severity
+    $res.dangerous = ($sevRank[$severity] -ge 2)
     if ($res.dangerous) { $null = $requirements.Add('★ 该分支会【写任意地址】（[reg+reg]），自动测试时必须跳过或只发安全值') }
     $res.inSizeRequired = $inSize
     $res.inSizeCheck = $inSizeCheck
@@ -4374,7 +4396,11 @@ function Get-LctPrfPayloadMap {
 
         # 危险判定：会写任意地址 / 调危险 API
         $dReasons = New-Object System.Collections.ArrayList
-        if ($bp.dangerous) { $null = $dReasons.Add('会写任意地址（[reg+reg]）') }
+        if (@($bp.calcWrites).Count -gt 0) { $null = $dReasons.Add('会写任意地址（[reg+reg]）') }
+        foreach ($ph in @($bp.privileged)) {
+            $lv = [string]$ph.level
+            if ($lv -eq 'critical' -or $lv -eq 'high') { $null = $dReasons.Add(('特权指令 ' + $ph.mnemonic + '（' + $lv + '）')) }
+        }
         $apiHits = New-Object System.Collections.ArrayList
         foreach ($c in @($bp.calls)) {
             if ([string]$c.kind -eq 'import') {

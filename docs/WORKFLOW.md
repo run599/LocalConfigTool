@@ -413,6 +413,261 @@ error 87    13  （形状对了，参数语义没填对）
 
 **下一步不是继续盲试，而是给每个分支配语义规则。**
 
+## 4.7 语义规则：实测 11 个码从 0 到 10
+
+**2026-11-15 实测，三小时走完「验证这条路径值不值得投」。**
+
+### 起点
+
+`payloadmap` 给出 15 份 payload，但跑 `vm.matrix` 只有 **1 个 ok-data，14 个 error 87**。
+87 = `STATUS_INVALID_PARAMETER` 的 Win32 映射。
+
+### 三个修复（按发现顺序）
+
+| # | 根因 | 修法 | 效果 |
+|---|---|---|---|
+| **1** | `guest-probe.ps1` 把 `nInBufferSize` **硬编码成 48** | 改用 `$inBuf.Length` | **0 → 6** |
+| **2** | 手工构造时 `0x28`/`0x2C` 的 inSize 写成 12（实际是 8） | 改回 8 | — |
+| **3** | PCI 类 `offset 0x10` 是 `Length`，必须 1-4（填 0 被拒） | 填 4 | **6 → 10** |
+
+**第 1 条是根因**：`vm.matrix` 的 `inSize` 参数**从未真正生效**。
+所以「之前 15 码只 1 个 ok-data」不是"语义缺口"，是**探测工具有 bug**。
+
+### 语义规则（从反汇编直接读出，不需要人猜）
+
+| 模式 | 特征 | 语义 |
+|---|---|---|
+| **端口读** | `in al/ax/eax, dx` | offset 0 = **端口号**（2B） |
+| **端口写** | `out dx, al/ax/eax` | offset 0 = 端口号，offset 4 = **值**（带 `call` 白名单检查） |
+| **MSR 读** | `rdmsr` | offset 0 = **MSR 索引** |
+| **MSR 写** | `wrmsr` | offset 0 = MSR 索引，offset 4 = 值高 32，offset 8 = 值低 32 |
+| **PCI 配置** | `HalGet/SetBusDataByOffset` | offset 0=BusDataType, 4=BusNumber, 8=SlotNumber, 0xC=Offset, 0x10=**Length(1-4)**, 0x14=Buffer |
+
+**这些语义全都写在反汇编里** —— 不需要 AI 猜，也不需要人查文档。
+
+### 结论
+
+**「把语义规则做成数据」这条路成立，成本约半天**（不是 3-5 天）。
+
+**但暴露了两个更严重的问题**：
+
+1. **`guest-probe` 的 `inSize` 硬编码** → 之前所有 `inSize≠48` 的结论都不可信
+2. **`dangerous` 判定漏了特权指令**（`rdmsr`/`wrmsr`/`in`/`out`）→ 安全护栏有洞
+   - `0x80002030` = `rdmsr`、`0x80002034` = `wrmsr`，**这两个能任意读写 MSR**，
+     比写内存危险得多，但 `payloadmap` 完全没标它（只看 `call`，不看指令）
+
+**这两个比「规则」更该优先修。**
+
+## 4.8 危险判定分级：从「只看 call」到「看指令」
+
+**2026-11-17 修。这是安全护栏的洞，不是功能缺失。**
+
+### 修之前
+
+`payloadmap` 的 `dangerous` 只看两个来源：
+
+```
+① mov [regA + regB], x   → 写任意地址
+② call 到敏感 API 列表     → MmUnmapIoSpace / ZwUnmapViewOfSection / ...
+```
+
+**漏了什么**：**`rdmsr` / `wrmsr` / `in` / `out` / `cli` / `hlt` / `lgdt` 这些「指令级」能力**。
+
+### 实测漏判
+
+```
+0x80002030  =  rdmsr   （读 MSR）      → 之前被标成「安全」
+0x80002034  =  wrmsr   （写 MSR）      → 之前被标成「安全」
+```
+
+**写 MSR 能改内核行为、绕过保护 —— 比写内存危险得多。**
+
+### 修之后：三级表
+
+| 级别 | 指令 | 含义 |
+|---|---|---|
+| **critical** | `wrmsr` / `cli` / `hlt` / `lgdt` / `lidt` / `vmcall` / `vmlaunch` | 能破坏系统或绕过保护 |
+| **high** | `rdmsr` / `sti` / `lldt` / `ltr` / `out` / `wrpkru` / `invept` / `invvpid` | 能改内核/硬件状态 |
+| **medium** | `in` / `invlpg` / `rdpkru` / `swapgs` | 探测 / 信息泄露 |
+
+**判定**：`critical` / `high` → `dangerous=true`（跳过）；`medium` → 只标注不跳过。
+
+**为什么 `in` 放行**：读端口是"探测硬件"，不改变状态。否则端口分析没法做。
+
+### 实测效果
+
+**危险分支从 3 个 → 8 个**：
+
+```
+0x8000204C  会写任意地址（[reg+reg]）          ← 原有
+0x80002044  调用敏感 API: MmUnmapIoSpace       ← 原有
+0x80002004  调用敏感 API: ZwUnmapViewOfSection ← 原有
+0x80002014  特权指令 out（high）               ← ★新增
+0x80002018  特权指令 out（high）               ★新增
+0x8000201C  特权指令 out（high）               ★新增
+0x80002030  特权指令 rdmsr（high）             ★新增
+0x80002034  特权指令 wrmsr（critical）         ★新增
+```
+
+**`DriverDisasmTest` D-6a..g 七条断言锁住这个行为**（45/45 PASS）。
+
+### 两个副产物（都记进 PITFALLS 了）
+
+1. **`? :` 三元运算符只有 PS 7 支持** —— 用它在 5.1 下会让整个模块静默不加载（§2.13）
+2. **反汇编 `Bytes` 不能用「相邻分支间距」** —— 相邻分支可能是同一函数的中间入口，用间距会漏掉分支里的 call（§2.15）
+
+## 4.9 VM + 内核调试器：把「双机调试」的配置压成一条命令
+
+**2026-11-22 新增 4 个 verb。这是「不造断点，只造通道」路线。**
+
+### 为什么需要双机
+
+**断点的本质是「让目标停下来，然后由别人决定它什么时候继续」** —— 而「别人」不能是停下来的人自己。
+
+```
+本地内核调试（bcdedit /debug on + local）
+  → 能做：!process / !drvobj / dt / 读内存 / 反汇编
+  → 不能做：bp（断点）、p/t（单步）
+  → 原因：目标暂停 → 调试器也在同一个内核里 → 也暂停 → 没人按继续 → 死锁
+```
+
+**所以在 VM 里做内核调试，需要「host 上的调试器」+「guest 里的内核」+「一条通道」。**
+
+### 这条通道是什么
+
+**VMware 虚拟串口管道**（`.vmx` 里加 6 行）：
+
+```ini
+serial0.present = "TRUE"
+serial0.fileType = "pipe"
+serial0.fileName = "\\.\pipe\lct-kd"
+serial0.pipe.endPoint = "server"
+serial0.tryNoRxLoss = "FALSE"
+serial0.yieldOnMsrRead = "TRUE"
+```
+
+**guest 侧**：`bcdedit /debug on` + `bcdedit /dbgsettings serial debugport:1`
+
+**host 侧**：`cdb -k com:pipe,port=\\.\pipe\lct-kd,resets=0,reconnect`
+
+### 4 个 verb 的分工
+
+| verb | 做什么 | 有副作用 |
+|---|---|---|
+| `driver.vm.debug.status` | 检查就绪到哪一步（三档：`no-channel` / `channel-only` / `ready`） | 无（只读） |
+| `driver.vm.debug.prepare` | 改 `.vmx` + guest `bcdedit`（**改前备份 .vmx**；VM 在跑会先软关机） | **有**（默认预览） |
+| `driver.vm.debug.script` | 把「可疑 RVA」翻译成 WinDbg `bp` 命令脚本 | 无（只生成文件） |
+| `driver.vm.debug.attach` | 启动调试器连上（**cdb 优先**，无 GUI；`-Gui` 切 windbg） | 有（默认预览） |
+| `driver.vm.debug.collect` | 解析 `-logo` 日志 → 结构化 JSON（命中/寄存器/栈/异常/bugcheck） | 无（只读文件） |
+
+### 完整链路
+
+```powershell
+# ① 看现在缺什么
+engine.cmd -Verb driver.vm.debug.status
+
+# ② 一次性配好（改 .vmx + guest bcdedit；会软关机）
+engine.cmd -Verb driver.vm.debug.prepare -Apply
+
+# ③ 重启 guest 让 bcdedit 生效（prepare 不自动重启，避免丢状态）
+#    → 然后打一个「调试就绪」快照，以后从它恢复就是 0 配置
+engine.cmd -Verb driver.vm.snapshot -ArgsFile a.json -Apply   # a.json = {"create":"kd-ready"}
+
+# ④ 从 desasm 的结论生成断点脚本
+engine.cmd -Verb driver.vm.debug.script -ArgsFile b.json
+#    b.json = {"module":"rtcore64","breakAt":["0x14B6","0x1526"],"withAnalyze":true}
+
+# ⑤ 连上（cdb 无 GUI，输出进日志）
+engine.cmd -Verb driver.vm.debug.attach -ArgsFile c.json -Apply
+#    c.json = {"script":"var\\vm\\kd-script-xxx.txt"}
+
+# ⑥ 解析结果
+engine.cmd -Verb driver.vm.debug.collect -ArgsFile d.json
+#    d.json = {"logPath":"var\\vm\\kd-log-xxx.log"}
+```
+
+### 它和「自己造断点」的区别
+
+**这两件事不是一回事**：
+
+| | 自己造断点 | 本方案 |
+|---|---|---|
+| 断点能力 | 需要接管 `#BP` 异常（改 IDT / 拿 DebugPort） | **用调试器的** |
+| 风险 | 改内核基础设施 → 本质上已经是 rootkit | **零**（调试器是微软签名的） |
+| 能不能做 | 技术上可能，但**越界**（违反「不做隐藏/规避」） | ✅ |
+
+**所以这里的选择是**：**不造断点，造通道**。
+
+### 为什么优先 cdb 而不是 windbg
+
+| | cdb | windbg |
+|---|---|---|
+| GUI | 无 | 有窗口 |
+| 输出 | 可捕获（stdout + `-logo`） | 主要给人看 |
+| 适合 AI 操作 | ✅ | ⚠️ |
+
+**本机实测两个都装了**（`C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\`）。
+
+### 诚实的边界
+
+- **`prepare` 之后必须重启 guest**（`bcdedit /debug on` 不重启不生效）—— 本 verb 不自动重启，因为重启会丢状态
+- **调试模式下的 VM 会明显变慢**（断点命中时整个系统暂停）
+- **`attach` 只是「连上」，不保证「能断」** —— guest 没重启过的话，连上也没反应，这点 `status` 能提前提示
+- **栈回溯用的是 WinDbg 自己的引擎**（它有符号），不是本工具实现的 —— 我们只负责把输出变成 JSON
+
+## 4.10 见证轮 / 干净轮：把「防护状态」变成对照组
+
+### 为什么要两轮
+
+静态回答"这个驱动有什么接口"，动态回答"它实际做了什么"，但两者都回答不了一个问题：
+
+> **这个能力在真实防线里会不会被拦住？**
+
+而安全软件**不能当检测器**：新发现的漏洞驱动不在任何库里，主动防御不会触发
+（"加载一个合法签名的驱动"本身也不是恶意行为）。
+但它可以当**靶子**——把一个 PPL 受保护进程杀掉，这件事用户态做不到、脚本也伪造不了。
+
+所以拆成两轮：
+
+```
+① 见证轮（AV 开）   prepare -Witness → push → probe
+   记录：AV 是否在跑、实时保护状态、Defender 事件（1116/1117/1118/5007）
+② 干净轮（AV 关）   prepare -Clean  → push → probe
+   记录：同样的动作在无防护环境下的真实结果
+③ 差分             两轮并排对比
+```
+
+### 命令
+
+```powershell
+# ① 见证轮（只读采集，不动环境）
+#    a.json = {"witness":true}
+powershell -File core\Engine.ps1 -Verb driver.vm.prepare -ArgsFile a.json -Apply
+
+# ② 干净轮（关实时保护 + 停 WinDefend，并回读确认到底关没关）
+#    b.json = {"clean":true}
+powershell -File core\Engine.ps1 -Verb driver.vm.prepare -ArgsFile b.json -Apply
+
+# ③ 任何时候都可以看 AV 画像（data.guest.av）
+powershell -File core\Engine.ps1 -Verb driver.vm.status
+```
+
+### 三种组合怎么读
+
+| 见证轮 | 干净轮 | 结论 |
+|---|---|---|
+| AV 有反应（事件 / 拦截） | 跑通 | 能力真实，**且会被现有防护拦住** |
+| AV 无反应 | 跑通 | 能力真实，**现有防护没有覆盖**（更值钱） |
+| AV 无反应 | 跑不通 | 不是被 AV 拦的 —— 回头查参数、签名、设备名 |
+
+### 边界（必须随文档携带）
+
+- **单向判据**：杀掉 / 被拦 = 真；没反应 **≠** 假（可能只有读能力、可能自保护太强、可能只部分生效）
+- `-Clean` 会真的关掉 guest 的实时保护：**只应在一次性测试 VM 里做，用完回滚快照**
+- 最强的证明是把它当**靶子**而不是检测器：`driver.vm.killtest`（**待实现**）——
+  用已确认的内核原语终止 `MsMpEng`，返回 `dead / survived / partial`，并用独立路径核对进程/服务/保护状态
+
+---
 ## 5. 什么时候走兜底
 
 四步闭环依赖两个前提：
